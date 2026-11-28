@@ -1,65 +1,93 @@
-# Docs
+---
+title: Documentation
+description: Install, configure, operate and contribute to Vulngraph.
+hide:
+  - toc
+---
 
-New here? [`getting-started.md`](getting-started.md) takes you from `docker compose up` to a working
-install with demo data, then your own cloud, then production. [`examples.md`](examples.md) and
-[`queries.md`](queries.md) show what it can do, and [`evaluating.md`](evaluating.md) is for deciding
-whether to trust it with access to your cloud. [`threat-model.md`](threat-model.md) sets out the
-trust boundaries and what is and is not defended.
+# Vulngraph documentation
 
-The product direction is a self-hosted security graph and CSPM with fast updates after a change and
-low operating cost. The [roadmap](../ROADMAP.md) separates today's interfaces from planned event
-sources, connectors and auditable agent access. [Inference cost controls](llm-providers.md#controlling-inference-cost)
-explain what works without a model and which cheaper-model choices still need evaluation.
+Vulngraph is a self-hosted security graph and cloud security posture management (CSPM) project.
+It collects resources, identities, repositories and findings, then derives relationships for
+inventory queries and security analysis. Inventory, correlation, checks and scoring run without an LLM.
 
-To understand the code, start here, in this order:
+New to the project? Start with the [installation guide](getting-started.md), or read the
+[capabilities](capabilities.md) and [known limitations](known-limitations.md) before deploying.
 
-1. [`architecture.md`](architecture.md) — the architecture overview: the
-   stores, the collect → correlate → decide → learn pipeline, and how it is
-   kept safe. Read this first.
-2. [`adr/README.md`](adr/README.md) — the historical record: significant
-   decisions already made, what was considered and rejected, and why. Check
-   here before re-proposing something.
-3. [`specs/README.md`](specs/README.md) — how a larger change can be proposed
-   as a short spec before implementation; a durable decision earns an entry
-   in `adr/`.
-4. [`connector-sdk.md`](connector-sdk.md) — how to add a collector, check or
-   scanner in-tree (a source change plus its registration, which the guide
-   locates for each: a scanner registers in two pods). To feed
-   findings from an external tool without code changes, use
-   `POST /api/scans/import`; to feed a VM's installed packages from your
-   own scanner, see [`iam/byoa-inventory.md`](iam/byoa-inventory.md).
+<div class="vg-doc-index" markdown>
 
-## Reference
+<section markdown>
 
-- [`capabilities.md`](capabilities.md) — what each part of Vulngraph does, in
-  detail, with its limits (the README has the summary).
-- [`examples.md`](examples.md) — what it looks like: real screenshots and recordings from the
-  bundled demo account, with the queries behind them. [`demo.md`](demo.md) describes that account.
-- [`connecting.md`](connecting.md) — step by step for AWS, GCP, Azure, GitHub, Okta, Google Workspace and
-  Kubernetes, including workload identity.
-- [`../ROADMAP.md`](../ROADMAP.md) — where the project is heading, and what it will not do.
-- [`faq.md`](faq.md) — short answers on write access, LLMs, egress, freshness and what it is not.
-- [`known-limitations.md`](known-limitations.md) — gaps that affect what
-  Vulngraph reports, and what it does about each.
-- `COVERAGE.md` — CSPM/CIEM check coverage against your own data. Not checked
-  in (it reflects whatever estate you point Vulngraph at); generate your own with
-  `go run ./cmd/coverage-gen`.
-- [`iam/`](iam) — IAM policies and setup for cloud-side read access this
-  platform's connectors need (read-only grants, not app config), and the
-  minimum GitHub App, Okta and Google Workspace grants
-  ([`iam/identity-and-code-connectors.md`](iam/identity-and-code-connectors.md)).
-  The built-in cloud roles they name allow more reads than the collectors
-  make: AWS `SecurityAudit` and `ViewOnlyAccess` (see
-  [`onboarding-aws-org.md#permissions`](onboarding-aws-org.md#permissions)),
-  GCP `Viewer` (see [`iam/gcp-cspm-permissions.md`](iam/gcp-cspm-permissions.md),
-  which also gives a custom role with only the collector's reads) and Azure
-  `Reader`, which is `*/read` on the subscription.
-- [`migrations.md`](migrations.md) — migration numbering rules (strict order,
-  contiguous numbers) and what enforces them.
-- [`performance/sizing.md`](performance/sizing.md) — estate dimensions, measured sizes,
-  unvalidated planning budgets and benchmarks to run before rollout.
-- [`pipeline-benchmarks.md`](pipeline-benchmarks.md) — generate synthetic inventory
-  and measure database work, graph refresh throughput and memory locally or in CI.
-- [`performance-assurance.md`](performance-assurance.md) — prioritised performance
-  worklist, workload coverage target and evidence required to close the gaps.
+## Install and connect
 
+Run the evaluation stack with Docker Compose, explore the bundled demo, then configure
+read-only access to your environment.
+
+- [Installation and demo](getting-started.md)
+- [Connector setup and permissions](connecting.md)
+- [AWS organization onboarding](onboarding-aws-org.md)
+- [Configuration reference](configuration.md)
+- [CLI scan without a database](quick-scan.md)
+
+</section>
+
+<section markdown>
+
+## Query and investigate
+
+Use the graph explorer, read-only Cypher, scheduled detections or MCP tools to inspect
+resources and their relationships.
+
+- [Queries and detections](queries.md)
+- [Worked examples](examples.md)
+- [Product security](use-cases/product-security.md)
+- [Cloud security](use-cases/cloud-security.md)
+- [Detection and response](use-cases/detection-response.md)
+- [Agent access and optional AI](agent-access.md)
+
+</section>
+
+<section markdown>
+
+## Operate a deployment
+
+Review permissions and resource requirements before connecting production environments.
+The sizing guide distinguishes measured workloads from unvalidated estimates.
+
+- [Production deployment](getting-started.md#6-production)
+- [Security hardening](security-hardening.md)
+- [Threat model](threat-model.md)
+- [Sizing and benchmark evidence](performance/sizing.md)
+- [Database migrations](migrations.md)
+- [Model providers and costs](llm-providers.md)
+
+</section>
+
+<section markdown>
+
+## Develop and contribute
+
+The architecture documentation describes the services and storage model. The connector SDK
+covers adding a source; ADRs record design decisions.
+
+- [Architecture](architecture.md)
+- [Contributing](../CONTRIBUTING.md)
+- [Connector SDK](connector-sdk.md)
+- [Architecture decisions](adr/README.md)
+- [Feature specifications](specs/README.md)
+- [Governance](../GOVERNANCE.md)
+
+</section>
+
+</div>
+
+## Scope and freshness
+
+Vulngraph is pre-1.0. The graph models collected configuration; it is not a packet trace,
+host EDR or general log SIEM. Scheduled collection and supported triggers update inventory.
+Source permissions, coverage and background job completion affect freshness.
+
+Read [CSPM coverage](cspm-coverage.md) for check coverage, [known limitations](known-limitations.md)
+for current boundaries, and the [roadmap](https://github.com/vulngraph/vulngraph/blob/main/ROADMAP.md)
+for planned work. The [full documentation index](reference.md) includes operational guides,
+specifications and historical benchmark reports beyond the main navigation.
