@@ -22,6 +22,9 @@ type Summary struct {
 	// ByEnvironment is keyed by prod|staging|dev|unknown, "" likewise unstamped.
 	ByOwner       map[string]int
 	ByEnvironment map[string]int
+	// ComputedAt is when the counts were read from storage. The service sets
+	// it; a snapshot may be served for a short time after (summary_snapshot.go).
+	ComputedAt time.Time
 }
 
 // summaryOpenFindings counts current open findings grouped by severity, score
@@ -75,6 +78,14 @@ func (r *CHRepo) Summary(ctx context.Context, f Filter) (Summary, error) {
 	if f.Source != "" {
 		query = fmt.Sprintf(summaryOpenFindings, "WHERE source = ?")
 		args = append(args, f.Source)
+	} else {
+		// The estate-wide join can exceed the query memory limit building a
+		// hash table for all enrichment rows. Bound sorting and allow spill.
+		qCtx = r.ch.WithQuerySettings(qCtx, map[string]any{
+			"join_algorithm":                       "full_sorting_merge",
+			"max_bytes_before_external_sort":       128 << 20,
+			"max_bytes_ratio_before_external_sort": 0,
+		})
 	}
 
 	s := newSummary()
@@ -115,7 +126,15 @@ func (s *Summary) add(sev Severity, band, owner, env string, n int) {
 	s.ByEnvironment[env] += n
 }
 
-// Summary reports aggregate counts of current findings for the overview.
+// Summary reports aggregate counts of current findings for the overview. The
+// result is a shared snapshot stamped with ComputedAt; callers must not mutate
+// its maps.
 func (s *Service) Summary(ctx context.Context, f Filter) (Summary, error) {
-	return s.repo.Summary(ctx, f)
+	sum, err := s.summaries.get(ctx, f.Source, func(ctx context.Context) (Summary, error) {
+		return s.repo.Summary(ctx, Filter{Source: f.Source})
+	})
+	if err != nil {
+		return Summary{}, fmt.Errorf("Summary: %w", err)
+	}
+	return sum, nil
 }
