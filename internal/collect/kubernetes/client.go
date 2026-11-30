@@ -238,7 +238,7 @@ func defaultClient(_ context.Context, cfg map[string]string) (k8sAPI, string, er
 	if err != nil {
 		return nil, "", fmt.Errorf("defaultClient: build client: %w", err)
 	}
-	dyn, err := dynamic.NewForConfig(rc)
+	dyn, err := newDynamicClient(rc)
 	if err != nil {
 		return nil, "", fmt.Errorf("defaultClient: dynamic client: %w", err)
 	}
