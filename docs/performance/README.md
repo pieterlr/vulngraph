@@ -187,3 +187,54 @@ budgets and scoped million-asset evidence. Neither report establishes full-profi
 
 [Critical-edge source measurements](critical-edge-measurements.md) record bounded
 ordered aggregation, exact version/property checks and the smaller-input tradeoff.
+
+### LocalStack connector sync and GitHub packages
+
+Run this opt-in integration check on a machine with Docker, AWS CLI, Go, Helm,
+and the pinned Ladybug library for the worker image's architecture. The runner
+creates fresh Postgres and ClickHouse stores and a private LocalStack 4.8
+container for Route 53 and EC2. A pinned Moto sidecar serves the ECS APIs on
+the same private network. The AWS CLI uses fixture credentials
+and an explicit loopback endpoint.
+
+```sh
+PERF_LINUX_GO_CACHE=/tmp/vg-localstack-go-cache \
+PERF_ENVELOPE_TEST='^TestLocalStackPackageSync$' \
+  bash scripts/benchmark-connector-envelope.sh smoke /tmp/vg-localstack-sync
+```
+
+Choose a fresh output directory. Two live AWS listings exercise the initial
+and unchanged sync paths. The repeatable inventory includes the following resources.
+
+- 1,000 EC2 instances split between two instance types, subnets and security groups. The check reads back every provisioned instance ID and its security-group, subnet and VPC edges.
+- 1,000 EBS volumes and 3,000 DNS A records with hosted-zone edges.
+- Two ECS clusters, eight services and eight container definitions. The test verifies cluster membership on each service and each service-to-container edge. Desired count is zero, so no container images are pulled or tasks executed.
+
+The check compares public and VPC-only SSH
+ingress, changes the public rule in LocalStack, and checks the finding's
+resolution on a third sync.
+
+Two local HTTPS GitHub SBOM responses supply packages for a vulnerable
+repository and a clean control. The test replays the collected inventory
+through the GitHub sync worker, verifies both repository dependency edges,
+and dispatches the OSV worker against a synthetic advisory server. It checks
+the affected package, its clean counterpart, and that an immediate second
+dispatch makes zero additional advisory batch requests. After SSH remediation, the test submits a full correlation job to River. Its
+completion enqueues the Ladybug rebuild. The first graph timer stops after Cypher reads
+verify the 1,000 collected instance-to-security-group links and the 1,000
+independently derived group memberships. The logs report each sync, correlation,
+rebuild, and first-sync-to-verified-graph elapsed time.
+
+After first graph publication the test starts the River enrichment and feed
+queues. It drains the queued finding jobs and backfill, verifies every open
+finding has a persisted score band, refreshes the graph and repeats the
+membership query. The second timer includes this work. Scoring uses base
+severity, KEV and exposure type. External feeds, model calls and notifications
+are disabled.
+
+Sync and OSV workers are invoked directly. The first timer includes the unchanged syncs, local advisory
+lookup, remediation sync and test reads. Setup, migrations and compilation are
+timed separately by the runner. Moto does not implement an unfiltered
+DescribeCapacityProviders request in this image. The AWS collector flags the
+listing as partial and skips absence-based retirement. This fixture exercises
+update and finding resolution. It does not measure deletion, live provider quotas or the wait for a scheduled full sweep.
