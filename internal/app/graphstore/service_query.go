@@ -310,7 +310,6 @@ func replaceQueryParam(query, name, val string) string {
 }
 
 // IsExposedEdge reports whether id has an ExposedToInternet edge.
-// Used by the enrichment fingerprint for cache invalidation.
 func (s *Service) IsExposedEdge(ctx context.Context, id string) (bool, error) {
 	var exposed bool
 	err := s.withRead(ctx, defaultQueryTimeout, func(conn *ladybug.Connection) error {

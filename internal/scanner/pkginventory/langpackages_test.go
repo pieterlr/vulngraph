@@ -61,7 +61,8 @@ func TestClassifyManifestCoversEveryParser(t *testing.T) {
 		require.Equal(t, tc.kind, got, "path %q", tc.path)
 		require.True(t, got.IsLanguage(), "%q must be parseable from bytes alone", tc.path)
 
-		pkgs := ParseManifest(got, tc.path, []byte(tc.data))
+		pkgs, err := ParseManifest(got, tc.path, []byte(tc.data))
+		require.NoError(t, err)
 		require.Len(t, pkgs, 1, "path %q must yield exactly one package", tc.path)
 		tc.want.Source = tc.path
 		require.Equal(t, tc.want, pkgs[0])
@@ -296,9 +297,11 @@ func TestLanguagePackages_GoProbeBudgetStopsTheWalk(t *testing.T) {
 type preInventoried struct {
 	fs.FS
 	pkgs []InstalledPackage
+	gap  string
 }
 
 func (p preInventoried) InventoriedPackages() []InstalledPackage { return p.pkgs }
+func (p preInventoried) LanguageGap() string                     { return p.gap }
 
 // The image scanner parses Go binaries as the layer stream goes past and keeps
 // only the result. If InventoryPackages ignored that, every Go image would report
@@ -306,8 +309,11 @@ func (p preInventoried) InventoriedPackages() []InstalledPackage { return p.pkgs
 // image.
 func TestInventoryPackages_IncludesPreInventoriedPackages(t *testing.T) {
 	want := InstalledPackage{Ecosystem: "Go", Name: "golang.org/x/net", Version: "v0.17.0", Source: "app/server"}
-	pkgs := InventoryPackages(context.Background(), preInventoried{
-		FS: fstest.MapFS{}, pkgs: []InstalledPackage{want},
-	}).Packages
-	require.Equal(t, []InstalledPackage{want}, pkgs)
+	for _, gap := range []string{"", "app/node_modules/unread/package.json could not be read"} {
+		inventory := InventoryPackages(context.Background(), preInventoried{
+			FS: fstest.MapFS{}, pkgs: []InstalledPackage{want}, gap: gap,
+		})
+		require.Equal(t, []InstalledPackage{want}, inventory.Packages)
+		require.Equal(t, gap, inventory.LanguageGap)
+	}
 }
