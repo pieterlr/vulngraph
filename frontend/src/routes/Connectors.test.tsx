@@ -29,22 +29,25 @@ test("a viewer sees connectors but no write actions", async () => {
   expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
 });
 
-test("an admin can sync a connector and sees confirmation", async () => {
+test("an empty 202 sync response adds no message", async () => {
   let synced = false;
   server.use(
     meHandler("admin"),
     http.get("/api/connectors", () => HttpResponse.json([conn])),
     http.post("/api/connectors/c1/sync", () => {
       synced = true;
-      return new HttpResponse(null, { status: 204 });
+      return new HttpResponse(null, { status: 202 });
     }),
   );
 
-  renderWithClient(<ConnectorsSection />);
+  const { container } = renderWithClient(<ConnectorsSection />);
 
-  fireEvent.click(await screen.findByRole("button", { name: "Sync now" }));
+  const button = await screen.findByRole("button", { name: "Sync now" });
+  const originalText = container.textContent;
+  fireEvent.click(button);
   await waitFor(() => expect(synced).toBe(true));
-  expect(await screen.findByText("Sync queued.")).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Sync now" })).toBeEnabled();
+  expect(container.textContent).toBe(originalText);
 });
 
 test("a sync failure renders visibly instead of the button silently resetting", async () => {

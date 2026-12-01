@@ -90,6 +90,7 @@ async function rawFetchError(res: Response): Promise<Error> {
 
 interface RequestOptions {
   signal?: AbortSignal;
+  emptyAccepted?: boolean;
 }
 
 // streamPost POSTs a JSON body and returns the in-flight response body, for
@@ -140,6 +141,10 @@ async function request<T>(
   }
   if (res.status === 204) return undefined as T;
   try {
+    if (res.status === 202 && options?.emptyAccepted) {
+      const text = await res.text();
+      return text === "" ? undefined as T : JSON.parse(text) as T;
+    }
     return await res.json() as T;
   } catch {
     // Server returned a 200 with a non-JSON body (e.g. an HTML error page).

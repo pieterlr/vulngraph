@@ -682,7 +682,8 @@ export function useDeleteConnector() {
 export function useSyncConnector() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => api.post<void>(`/api/connectors/${encodeURIComponent(id)}/sync`),
+    mutationFn: (id: string) =>
+      api.post<void>(`/api/connectors/${encodeURIComponent(id)}/sync`, undefined, { emptyAccepted: true }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["connectors"] }),
   });
 }

@@ -14,7 +14,7 @@ import {
   useSyncConnector,
 } from "../lib/queries";
 import { Button, Card, Empty, ErrorNote, Loading, StatusDot } from "../components/ui";
-import { ConfirmButton, FormField, FormActions, SuccessNote } from "../components/form";
+import { ConfirmButton, FormField, FormActions } from "../components/form";
 import { timeAgo } from "../lib/format";
 import { ConnectorDiskScan } from "../components/ConnectorDiskScan";
 import { AwsOrgPanel, AwsOrgSetupGuide, generateExternalId } from "./AwsOrg";
@@ -203,7 +203,6 @@ function ConnectorCard({ connector: c, isAdmin }: { connector: Connector; isAdmi
             </Button>
             <ConfirmButton label="Delete" verb="delete" onConfirm={() => del.mutate(c.id)} isPending={del.isPending} />
           </div>
-          {sync.isSuccess && !sync.isPending && <SuccessNote message="Sync queued." />}
           {sync.isError && <ErrorNote message={(sync.error as Error).message} />}
           {setMode.isError && <ErrorNote message={(setMode.error as Error).message} />}
           {del.isError && <ErrorNote message={(del.error as Error).message} />}
