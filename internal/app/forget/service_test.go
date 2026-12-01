@@ -18,17 +18,21 @@ type fakePopulationReader struct {
 	staleness      []StoredCount
 	candidates     map[string][]Candidate
 	candidateCalls map[string]int
+	// The cutoffs the last calls were made with.
+	absentBefore, confirmedBefore, candidatesBefore time.Time
 }
 
-func (f *fakePopulationReader) ScopeStaleness(context.Context, string, []string, time.Time, time.Time) ([]StoredCount, error) {
+func (f *fakePopulationReader) ScopeStaleness(_ context.Context, _ string, _ []string, absentBefore, confirmedBefore time.Time) ([]StoredCount, error) {
+	f.absentBefore, f.confirmedBefore = absentBefore, confirmedBefore
 	return f.staleness, nil
 }
 
-func (f *fakePopulationReader) ScopeCandidateIDs(_ context.Context, _, assetType, _ string, _ time.Time, _ int) ([]Candidate, error) {
+func (f *fakePopulationReader) ScopeCandidateIDs(_ context.Context, _, assetType, _ string, confirmedBefore time.Time, _ int) ([]Candidate, error) {
 	if f.candidateCalls == nil {
 		f.candidateCalls = map[string]int{}
 	}
 	f.candidateCalls[assetType]++
+	f.candidatesBefore = confirmedBefore
 	return f.candidates[assetType], nil
 }
 
@@ -243,4 +247,61 @@ func TestEnforceScoped_RefusesTypesNotTombstoneEligible(t *testing.T) {
 	require.False(t, svc.enforceScoped("ec2_instance"))
 	require.False(t, svc.enforceScoped("gce_instance"))
 	require.True(t, svc.enforceScoped("vpc"))
+}
+
+// A per-repository scope is audited for the sync worker's reconciliation and
+// is not evaluated here: one stored record and four gauge series per
+// repository and kind would be thousands per connector, each the same
+// population_too_small refusal.
+func TestEvaluate_PerRepositoryScopesAreNotRecordedPerScope(t *testing.T) {
+	for _, family := range []string{"github:declared-k8s", "github:declared-tf", "github:declared-images", "github:declared-identities"} {
+		sc, ok := ParseScope("org/app/" + family)
+		require.True(t, ok, family)
+		require.True(t, sc.Family.PerRepository && sc.Family.RegionScoped, family)
+		require.Equal(t, "org/app", sc.Region, "the repository is the prefix, slash included")
+		require.NotContains(t, EnforceableTypes(), sc.Family.Types[0], "the population read must not group a type by thousands of repositories")
+	}
+
+	metrics := &fakeMetrics{}
+	svc := NewService(ModeEnforce, map[string]bool{"vpc": true}, &fakePopulationReader{}, &fakeStore{}, fakeEdgeHealth{}, metrics)
+	n, err := svc.Evaluate(context.Background(), Sweep{
+		ConnectorID: "conn-1", At: time.Now(),
+		Scope: []ScopeEnumeration{
+			{Scope: "org/app/github:declared-k8s", Types: []string{"declared_k8s_workload"}, Count: 3},
+			{Scope: "123/github:repos", Types: []string{"github_repo"}, Count: 1},
+		},
+	})
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Len(t, metrics.verdicts, 1)
+	require.Equal(t, "123/github:repos", metrics.verdicts[0].scope)
+}
+
+// last_seen is not refreshed by every sweep that sees an asset: a sync whose
+// rows are unchanged leaves its write out for up to StampLag. An asset seen
+// alive by such a sweep and missing from the next must not read as confirmed
+// absent, so the confirm cutoff sits StampLag (and the skew) further back than
+// ConfirmWindow — for the count and for the ids that become tombstones alike.
+func TestEvaluate_ConfirmCutoffAllowsForStampLag(t *testing.T) {
+	sweepAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	scope := "us-east-1/ec2:security-groups"
+	pop := &fakePopulationReader{
+		staleness:  []StoredCount{{Region: "us-east-1", Type: "security_group", Stored: 20, Absent: 5, Confirmed: 5}},
+		candidates: map[string][]Candidate{"security_group": {{ID: "sg-1", LastSeen: sweepAt.Add(-12 * time.Hour)}}},
+	}
+	prev := sweepAt.Add(-3 * time.Hour)
+	store := &fakeStore{states: map[ScopeKey]ScopeState{
+		{Scope: scope, AssetType: "security_group"}: {LastCompleteAt: prev, PrevCompleteAt: prev},
+	}}
+	svc := NewService(ModeEnforce, map[string]bool{"security_group": true}, pop, store, fakeEdgeHealth{}, nil)
+
+	_, err := svc.Evaluate(context.Background(), Sweep{ConnectorID: "conn-1", At: sweepAt,
+		Scope: []ScopeEnumeration{{Scope: scope, Types: []string{"security_group"}, Count: 20}}})
+	require.NoError(t, err)
+
+	want := sweepAt.Add(-ConfirmWindow - StampLag - observationSkew)
+	require.Equal(t, want, pop.confirmedBefore)
+	require.Equal(t, want, pop.candidatesBefore, "the ids fetched for tombstones use the same cutoff as the count")
+	require.Equal(t, sweepAt.Add(-observationSkew), pop.absentBefore, "absence from this sweep is unaffected")
+	require.Equal(t, 1, store.tombstonesByType["security_group"])
 }

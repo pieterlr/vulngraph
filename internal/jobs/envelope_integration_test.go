@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,10 +32,12 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/enrichcache"
 	"github.com/vulngraph/vulngraph/internal/app/finding"
 	"github.com/vulngraph/vulngraph/internal/app/graphstore"
+	"github.com/vulngraph/vulngraph/internal/app/loadset"
 	"github.com/vulngraph/vulngraph/internal/checks"
 	"github.com/vulngraph/vulngraph/internal/collect"
 	"github.com/vulngraph/vulngraph/internal/db"
 	"github.com/vulngraph/vulngraph/internal/httpsrv"
+	"github.com/vulngraph/vulngraph/internal/jobs/enrichwork"
 	"github.com/vulngraph/vulngraph/internal/memlimit"
 	"github.com/vulngraph/vulngraph/internal/perfassurance"
 	"github.com/vulngraph/vulngraph/internal/worklimit"
@@ -42,13 +46,32 @@ import (
 
 var envelopeQueues = []string{queueSync, queueEnrich, queueCorrelate, queueGraph, queueDangling}
 
+// A superseded wakeup is explained only when the retained successor proves the
+// same shard, higher priority and later identity. Unexplained cancellation and
+// discarded jobs remain failures. The separate raw attempt audit also retains
+// errors from jobs that later completed; this CASE does not excuse those errors.
+const envelopeQueueStatesQ = `SELECT j.queue, CASE
+ WHEN j.kind='enrich_sweep' AND j.args->>'backfill_only' IS DISTINCT FROM 'true'
+  AND COALESCE((j.metadata->>'snoozes')::int,0)=0 AND j.state='scheduled' AND j.scheduled_at>now()
+ THEN 'future_periodic'
+ WHEN j.kind='enrich_batch' AND j.state='cancelled' AND COALESCE(cardinality(j.errors),0)=0 AND EXISTS (
+  SELECT 1 FROM river_job next WHERE next.id=(j.metadata #>> '{output,enrichment_promoted_to}')::bigint
+  AND next.id>j.id AND next.kind=j.kind AND next.queue=j.queue
+  AND next.args->>'shard'=j.args->>'shard' AND next.priority<j.priority
+  AND next.priority=(j.metadata #>> '{output,priority}')::int)
+ THEN 'priority_promoted'
+ ELSE j.state::text END AS observed_state, count(*)
+ FROM river_job j WHERE j.queue=ANY($1) GROUP BY j.queue,observed_state`
+
 type envelopeReport struct {
 	Version           int                      `json:"version"`
 	Source            string                   `json:"source"`
 	Platform          string                   `json:"platform"`
 	Connectors        int                      `json:"configured_connectors"`
 	Resources         int                      `json:"fixture_assets_excluding_stable_sentinel"`
+	Dense             *envelopeDensePlan       `json:"dense_findings,omitempty"`
 	CollectHoldMillis int                      `json:"modeled_whole_result_hold_milliseconds"`
+	WholeResult       bool                     `json:"findings_collected_as_whole_result"`
 	Sizes             []int                    `json:"connector_asset_counts"`
 	Scopes            []envelopeScope          `json:"connector_scopes"`
 	Queues            map[string]int           `json:"queue_worker_limits"`
@@ -81,32 +104,61 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 	require.NotEmpty(t, dir)
 	tempRoot := t.TempDir()
 	t.Setenv("TMPDIR", tempRoot)
-	ctx, cancel := context.WithTimeout(t.Context(), 55*time.Minute)
+	runLimit := 55 * time.Minute
+	if raw := os.Getenv("PERF_ENVELOPE_TIMEOUT_SECONDS"); raw != "" {
+		seconds, err := strconv.Atoi(raw)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, seconds, 60)
+		require.LessOrEqual(t, seconds, 10800)
+		runLimit = time.Duration(seconds) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), runLimit)
 	defer cancel()
 	traceFile, err := os.Create(filepath.Join(dir, "worker-timeline.jsonl"))
 	require.NoError(t, err)
 	trace := &envelopeTrace{file: traceFile, active: map[string]int{}, peak: map[string]int{}}
 	defer traceFile.Close()
-	r := &envelopeReport{Version: 11, Source: os.Getenv("PERF_COMMIT"), Platform: runtime.GOOS + "/" + runtime.GOARCH,
+	r := &envelopeReport{Version: 12, Source: os.Getenv("PERF_COMMIT"), Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Connectors: n, Resources: resources, Scopes: scopes, Sizes: envelopeScopeSizes(scopes, resources), Queues: map[string]int{},
 		Scope: []string{"one worker replica; production queue concurrency", "provider round-robin admission; version4 grouped providers sequentially", "production five-second coalescer; prior version5 flushed only after sync drain", "production enrichment periodic recurrence and offset; explicit inventory waves and final graph reconciliation", "synthetic per-provider Collect Result allocation; no SDK/API cost or quota proof",
 			"25 correlation rules; default CSPM checks; four local enrichment sources; native graph",
 			"HTTP domain handlers over loopback; no authentication middleware or browser",
-			"250ms worker samples include benchmark observer; no forced GC; native allocator bytes not separately available",
+			"250ms worker samples include benchmark observer; no harness-injected GC, production idle reclamation active; native allocator bytes not separately available",
 			"temporary file peaks include visible native files and unlinked open correlation spools; Docker disk is not a Kubernetes ephemeral-storage quota",
 			"atomic graph pointer swap does not prove a committed cross-table ClickHouse generation",
 			"proof-aware fallback deletion behavior has a separate adversarial replay; raw delayed correlation rows are counted explicitly",
 			"wave drain excludes future scheduled enrichment wakeups; independent final factor oracle enforces freshness",
+			"priority promotion retains cancelled wakeups plus verified higher-priority successors; unexplained cancellations remain failures",
 			"no external feeds, scans, LLM, additional replicas or 24-hour soak"}}
 	expectedFindings := 0
 	for _, size := range r.Sizes {
 		expectedFindings += (size + 98) / 100
 	}
-	r.Schedule = map[string]any{"recurrence_seconds": defaultEnrichInterval.Seconds(), "scheduled_offset_seconds": 480,
-		"maximum_admissions_per_execution": enrichSweepMax, "continuation_delay_seconds": enrichSweepContinuationDelay.Seconds(), "expected_fixture_findings": expectedFindings,
-		"executions_if_entire_corpus_requires_drift": (expectedFindings + enrichSweepMax - 1) / enrichSweepMax,
-		"freshness_diagnostic_seconds":               1800, "qualification": "enumeration floor only; pending work, checkpoint and actual stale factors are recorded separately"}
+	r.Dense, err = newEnvelopeDense(os.Getenv("PERF_ENVELOPE_FINDINGS_PER_ASSET"), r.Sizes)
+	require.NoError(t, err)
+	if r.Dense != nil {
+		ctx = context.WithValue(ctx, envelopeDenseKey{}, r.Dense)
+		expectedFindings = r.Dense.Total
+		trace.aggregateEnrichment = true
+		r.Scope = append(r.Scope, "dense skew repeats 300,60,10,10,10,2,2,2,2,2 and ten zero-finding assets; mean20, all synthetic misconfiguration findings",
+			"native dense oracle checks all workload labels/IDs with exact counts; scores for non-anchor Asset/K8sWorkload; Repo has no score column and propagated anchor scores are not asserted",
+			"cold real finding ingestion and enrichment; no preseeded scores or accelerated scheduler; dense audit streams all expected IDs, static severity only",
+			"dense successful enrichment trace events aggregated; no unbounded per-finding observer map; persisted job attempts retained")
+	}
+	r.Schedule = map[string]any{"recurrence_seconds": defaultEnrichInterval.Seconds(), "startup_scheduled_offset_seconds": 480, "recurring_scheduled_offset_seconds": 0,
+		"source_key_page_rows": 8192, "source_pages_per_execution_max": 64, "requested_source_keys_per_execution": 512 * 1024, "soft_execution_seconds": 5,
+		"checkpoint_max_raw_keys": enrichwork.MaxRequestRows,
+		"scoring_batch_rows":      enrichwork.PageRows, "pending_shards": enrichwork.Shards,
+		"pending_max_rows_per_shard": 512, "expected_fixture_findings": expectedFindings,
+		"freshness_diagnostic_seconds": 1800,
+		"qualification":                "private batch prototype; durable raw-key progress is enumeration only, not scoring completion; ordinary new-pass recurrence unchanged"}
+
+	var freshnessState atomic.Uint32 // 0 awaiting witness, 1 timely witness, 2 deadline missed
 	t.Cleanup(func() {
+		if freshnessState.Load() == 2 {
+			r.Failures = append(r.Failures, "no complete full-corpus changed-factor witness within 1800s")
+			r.Passed = false
+		}
 		r.Passed = r.Passed && !t.Failed()
 		if t.Failed() && len(r.Failures) == 0 {
 			r.Failures = append(r.Failures, "integration assertion failed; retained run.log has the exact assertion")
@@ -160,7 +212,9 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 		if lastWave < 0 {
 			return
 		}
-		auditCtx, done := context.WithTimeout(context.Background(), 30*time.Second)
+		// An audit's duration grows with the fixture; the wave audits run under
+		// the test's own deadline.
+		auditCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 		defer done()
 		audit, err := envelopeAuditFreshness(auditCtx, ch, r.Sizes, scopes, lastWave, "final_before_cleanup")
 		r.Freshness = append(r.Freshness, audit)
@@ -172,7 +226,11 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 	cipher, err := connector.NewCipher(testKey(t))
 	require.NoError(t, err)
 	conns := connector.NewService(connector.NewPGRepo(pool), cipher)
-	inv := asset.NewService(asset.NewCHRepo(ch)).WithDeletionProofs(conns)
+	// Wired as the worker wires it: writers record against the load-set marker
+	// and the graph reads the load set only when the marker moved, so a change
+	// the marker misses fails the native oracle below.
+	loadSet := loadset.NewService(loadset.NewPGRepo(pool))
+	inv := asset.NewService(asset.NewCHRepo(ch)).WithDeletionProofs(conns).WithLoadSetMarker(loadSet)
 	cache := enrichcache.NewService(enrichcache.NewPGRepo(pool))
 	findings := finding.NewService(finding.NewCHRepo(ch)).WithResolveObserver(cache)
 	stable := asset.Asset{ID: "envelope-stable", Name: "stable", Type: "container_image", Provider: asset.ProviderAWS, LastSeen: time.Now()}
@@ -182,11 +240,11 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 	defer graph.Close()
 	graph.SetLoadThreads(2)
 	graph.WithSyncMetrics(trace)
-	graph.WithWorkCapacity(capacity)
+	graph.WithWorkCapacity(envelopeGraphCapacity{capacity, trace})
 	signals := soakSignals{findings}
 	syncGraph := LadybugSyncFn(func(ctx context.Context) error {
 		finish := trace.begin("graph", "")
-		err := graph.SyncFromSources(ctx, 0, inv, inv, signals)
+		err := graph.SyncIfLoadSetChanged(ctx, envelopeLoadSetMarker{loadSet}, inv, inv, signals)
 		finish(err)
 		return err
 	})
@@ -197,10 +255,16 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 	require.GreaterOrEqual(t, hold, 0)
 	require.LessOrEqual(t, hold, 5000, "modeled collection hold is bounded")
 	r.CollectHoldMillis = hold
-	producer := &envelopeCollector{trace: trace, hold: time.Duration(hold) * time.Millisecond, scopes: scopes}
+	producer := &envelopeCollector{trace: trace, hold: time.Duration(hold) * time.Millisecond, scopes: scopes, dense: r.Dense}
+	// The collector streams its findings unless the run asks for the path a
+	// collector that does not stream takes, to measure the two against each other.
+	var registered collect.Collector = producer
+	if r.WholeResult = os.Getenv("PERF_ENVELOPE_WHOLE_RESULT") == "1"; r.WholeResult {
+		registered = wholeResultOnly{collector: producer}
+	}
 	registry := collect.NewRegistry()
 	for _, kind := range []connector.Type{connector.TypeAWS, connector.TypeGCP, connector.TypeKubernetes, connector.TypeGitHub} {
-		registry.Register(kind, producer)
+		registry.Register(kind, registered)
 	}
 	ids := make([]string, n)
 	for i, size := range r.Sizes {
@@ -221,11 +285,11 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 	blast := &soakBlast{assets: inv, graph: graph}
 	observed := &soakEnricher{service: enrich.NewService(findings, enrich.NewSignalCHRepo(ch), []enrich.Source{
 		enrich.BaseSeverity{}, enrich.KEV{}, enrich.ExposureType{}, enrich.BlastRadius{Counter: blast, Provider: blast}}), values: map[string]soakEnrichmentValue{}}
+	observed.skipObservation = r.Dense != nil
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &envelopeSyncWorker{SyncWorker: &SyncWorker{connectors: conns, registry: registry, assets: inv, findings: findings, checks: checks.Default()}, trace: trace})
-	river.AddWorker(workers, &EnrichWorker{enrich: &envelopeEnricher{soakEnricher: observed, trace: trace}, findings: newEnrichFindingFetcher(findings), cache: cache})
-	river.AddWorker(workers, newEnrichSweepWorker(findings, cache))
-	river.AddWorker(workers, &CorrelateWorker{correlate: correlation, assets: inv, findings: findings, enrichCache: cache, ladybug: syncGraph, findingsList: findings, derivedAssets: inv})
+	registerEnrichmentWorkers(workers, pool, &EnrichWorker{enrich: &envelopeEnricher{soakEnricher: observed, trace: trace}, findings: newEnrichFindingFetcher(findings), cache: cache, graph: envelopeGraphContext{graph}}, findings)
+	river.AddWorker(workers, &CorrelateWorker{correlate: correlation, assets: inv, findings: findings, enrichCache: cache, ladybug: syncGraph, findingsList: findings, derivedAssets: inv, loadSet: inv})
 	river.AddWorker(workers, &LadybugRebuildWorker{ladybug: syncGraph})
 	river.AddWorker(workers, &InventoryRetirementWorker{proofs: conns, assets: inv, findings: findings})
 	river.AddWorker(workers, &DanglingSweepWorker{findings: findings, assets: inv})
@@ -235,7 +299,8 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 		queues[name] = queueConfig(name)
 		r.Queues[name] = queues[name].MaxWorkers
 	}
-	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{Queues: queues, Workers: workers, Middleware: WorkerMiddleware(capacity, nil), PeriodicJobs: []*river.PeriodicJob{newEnrichSweepPeriodic(0)}})
+	middleware := envelopeAdmissionMiddleware(trace, capacity, enrichwork.NewRepo(pool))
+	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{RescueStuckJobsAfter: capacityRescueAfter, Queues: queues, Workers: workers, Middleware: middleware, PeriodicJobs: []*river.PeriodicJob{newEnrichSweepPeriodic(0)}})
 	require.NoError(t, err)
 	riverCtx, stopRiver := soakRiverContext(ctx)
 	defer stopRiver()
@@ -261,6 +326,12 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 	stopReads := envelopeReads(t, ctx, inv, findings, graph, trace, r)
 	defer stopReads()
 	previousFailedJobs := 0
+	var changedDeadline time.Time
+	recordWitness := func(audit envelopeFreshnessAudit, completed time.Time) {
+		if envelopeTimelyWitness(audit, completed, changedDeadline, expectedFindings) && freshnessState.CompareAndSwap(0, 1) {
+			trace.write(map[string]any{"event": "changed_factor_witness", "completed_at": completed, "deadline": changedDeadline, "audit": audit})
+		}
+	}
 	for wave, name := range []string{"initial", "unchanged", "changed_one_percent", "partial_omission", "confirmed_deletion", "reappearance"} {
 		if wave == 2 {
 			producer.revision.Store(1)
@@ -276,6 +347,23 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 		}
 		lastWave = wave
 		start := time.Now()
+		if wave == 2 {
+			changedDeadline = start.Add(30 * time.Minute)
+			timerDone := make(chan struct{})
+			timer := time.AfterFunc(time.Until(changedDeadline), func() {
+				defer close(timerDone)
+				if freshnessState.CompareAndSwap(0, 2) {
+					trace.write(map[string]any{"event": "changed_factor_deadline", "deadline": changedDeadline, "reason": "no complete full-corpus changed-factor witness"})
+					cancel()
+				}
+			})
+			// Join an already-running callback before trace/database cleanup.
+			defer func() {
+				if !timer.Stop() {
+					<-timerDone
+				}
+			}()
+		}
 		trace.write(map[string]any{"event": "wave_start", "wave": name})
 		for _, i := range envelopeSchedule(scopes) {
 			_, err = client.Insert(ctx, SyncConnectorArgs{ConnectorID: ids[i]}, nil)
@@ -284,13 +372,13 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 		// Start broad work after a quarter of scopes committed, so it reads a
 		// populated inventory while other syncs remain active. On changed waves
 		// wait for actual enrichment, not an artificial enrichment allocation.
-		envelopeWaitOverlap(t, ctx, pool, trace, start, n, wave == 0 || wave == 2)
+		envelopeWaitOverlap(t, ctx, pool, trace, r, start, n, wave == 0 || wave == 2)
 		_, err = client.Insert(ctx, CorrelateArgs{}, fullCorrelateOpts())
 		require.NoError(t, err)
 		_, err = client.Insert(ctx, LadybugRebuildArgs{}, nil)
 		require.NoError(t, err)
 		envelopeDrain(t, ctx, pool, ch, trace, r)
-		partialCorrelateCoalescer.flush(ctx, client, client)
+		partialCorrelateCoalescer.flushWithAdmission(ctx, client, client, true)
 		envelopeDrain(t, ctx, pool, ch, trace, r)
 		if wave == 4 {
 			_, err = client.Insert(ctx, InventoryRetirementArgs{}, nil)
@@ -325,31 +413,54 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 			r.Waves[len(r.Waves)-1]["retained_raw_correlation_edges_to_deleted_assets"] = envelopeVerifyStream(t, verifyCtx, ch, r.Sizes, scopes, wave)
 			native := envelopeVerifyNative(t, verifyCtx, graph, r.Sizes, scopes, wave, nativeBaseline)
 			r.Waves[len(r.Waves)-1]["native_node_count"] = native
-			envelopeVerifyFindings(t, verifyCtx, findings, r.Sizes, scopes, wave)
+			if r.Dense != nil {
+				require.NoError(t, envelopeVerifyDenseFindings(verifyCtx, ch, r.Sizes, scopes, wave))
+			} else {
+				envelopeVerifyFindings(t, verifyCtx, findings, r.Sizes, scopes, wave)
+			}
 			audit, auditErr := envelopeAuditFreshness(verifyCtx, ch, r.Sizes, scopes, wave, name)
+			completed := time.Now().UTC()
 			r.Freshness = append(r.Freshness, audit)
 			require.NoError(t, auditErr)
+			recordWitness(audit, completed)
 			if wave >= 2 {
-				feasibility, feasibilityErr := envelopeFreshnessFeasibility(verifyCtx, pool, cache, audit, r.Waves[2]["started_at"].(time.Time).Add(30*time.Minute))
+				feasibility, feasibilityErr := envelopeFreshnessFeasibility(verifyCtx, pool, audit, r.Waves[2]["started_at"].(time.Time).Add(30*time.Minute))
 				r.Waves[len(r.Waves)-1]["enrichment_schedule_feasibility"] = feasibility
 				if feasibilityErr != nil {
 					r.Failures = append(r.Failures, feasibilityErr.Error())
 				}
 				require.NoError(t, feasibilityErr)
 			}
-			var enrichment soakReport
-			verifySoakEnrichment(t, verifyCtx, pool, ch, findings, observed, &enrichment)
-			r.Waves[len(r.Waves)-1]["verified_enrichment_scores"] = enrichment.VerifiedScores
+			if r.Dense == nil {
+				var enrichment soakReport
+				verifySoakEnrichment(t, verifyCtx, pool, ch, findings, observed, &enrichment)
+				r.Waves[len(r.Waves)-1]["verified_enrichment_scores"] = enrichment.VerifiedScores
+			}
 		}()
 		require.Empty(t, r.Failures, "stop on a decisive failed wave")
+		if os.Getenv("PERF_ENVELOPE_INITIAL_ONLY") == "1" {
+			r.Scope = append(r.Scope, "explicit initial-wave-only oracle smoke; no changed/lifecycle/freshness acceptance")
+			require.Equal(t, r.Freshness[len(r.Freshness)-1].Expected, r.Freshness[len(r.Freshness)-1].Matched)
+			break
+		}
 	}
 	// Do not enqueue a forced scoring sweep. Observe the real periodic/cache
 	// path, with a declared bounded diagnostic wait, while reads remain active.
-	freshnessDeadline := r.Waves[2]["started_at"].(time.Time).Add(30 * time.Minute)
-	if err := envelopeWaitFreshness(ctx, ch, r.Sizes, scopes, lastWave, freshnessDeadline, r, trace); err != nil {
-		r.Failures = append(r.Failures, err.Error())
-		require.NoError(t, err)
+	if len(r.Waves) > 2 && freshnessState.Load() != 1 {
+		if err := envelopeWaitFreshness(ctx, ch, r.Sizes, scopes, lastWave, changedDeadline, r, trace); err != nil {
+			r.Failures = append(r.Failures, err.Error())
+			require.NoError(t, err)
+		}
+		recordWitness(r.Freshness[len(r.Freshness)-1], time.Now().UTC())
+		require.Equal(t, uint32(1), freshnessState.Load(), "freshness proof must finish inside its deadline")
 	}
+	trace.write(map[string]any{"event": "final_drain_start"})
+	require.Zero(t, envelopeDrain(t, ctx, pool, ch, trace, r), "fresh factors alone do not prove background work completed")
+	audit, auditErr := envelopeAuditFreshness(ctx, ch, r.Sizes, scopes, lastWave, "post_final_drain")
+	r.Freshness = append(r.Freshness, audit)
+	require.NoError(t, auditErr)
+	require.Equal(t, audit.Expected, audit.Matched)
+	trace.write(map[string]any{"event": "final_drain_end"})
 	stopReads()
 	require.Zero(t, blast.failures.Load(), "failed blast queries must not become fast unknown fallbacks")
 	require.Empty(t, r.Failures)
@@ -360,15 +471,17 @@ func TestConnectorMemoryEnvelope(t *testing.T) {
 	r.Passed = true
 }
 
-func envelopeWaitOverlap(t *testing.T, ctx context.Context, pool *pgxpool.Pool, trace *envelopeTrace, after time.Time, scopes int, needEnrichment bool) {
+func envelopeWaitOverlap(t *testing.T, ctx context.Context, pool *pgxpool.Pool, trace *envelopeTrace, report *envelopeReport, after time.Time, scopes int, needEnrichment bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		envelopeRequireRunning(t, ctx, trace, report)
 		var count int
 		require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM river_job WHERE kind='sync_connector' AND state='completed' AND finalized_at >= $1", after).Scan(&count))
+		envelopeRequireRunning(t, ctx, trace, report)
 		trace.mu.Lock()
 		enriching := trace.active["enrich"]
 		trace.mu.Unlock()
@@ -389,7 +502,8 @@ func envelopeDrain(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ch *db
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		rows, err := pool.Query(ctx, "SELECT queue,CASE WHEN kind='enrich_sweep' AND state='scheduled' AND scheduled_at>now() THEN 'future_periodic' ELSE state::text END AS observed_state,count(*) FROM river_job WHERE queue=ANY($1) GROUP BY queue,observed_state", envelopeQueues)
+		envelopeRequireRunning(t, ctx, trace, report)
+		rows, err := pool.Query(ctx, envelopeQueueStatesQ, envelopeQueues)
 		require.NoError(t, err)
 		pending, failed := 0, 0
 		counts := map[string]int{}
@@ -399,7 +513,7 @@ func envelopeDrain(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ch *db
 			require.NoError(t, rows.Scan(&queue, &state, &count))
 			counts[queue+"/"+state] = count
 			switch state {
-			case "completed", "future_periodic":
+			case "completed", "future_periodic", "priority_promoted":
 			case "cancelled", "discarded":
 				failed += count
 			default:
@@ -408,9 +522,16 @@ func envelopeDrain(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ch *db
 		}
 		require.NoError(t, rows.Err())
 		rows.Close()
+		var invalidations int
+		require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM enrichment_pending").Scan(&invalidations))
+		counts["finding_invalidations"] = invalidations
+		pending += invalidations
 		buffered, full, age := partialCorrelateCoalescer.buf.state()
 		flushing := partialCorrelateCoalescer.flushing.Load()
 		trace.write(map[string]any{"event": "queues", "counts": counts, "buffered_changed_ids": buffered, "buffered_full": full, "buffer_age_seconds": age.Seconds(), "coalescer_flushing": flushing})
+		if envelopeDense(ctx) != nil {
+			require.Zero(t, failed, "dense diagnostic stops at a terminal failed background job")
+		}
 		envelopeCheckCorrelationLimit(t, ctx, pool, ch, trace, report)
 		if pending == 0 && buffered == 0 && !full && flushing == 0 {
 			return failed
@@ -434,6 +555,8 @@ func envelopeReads(t *testing.T, ctx context.Context, inv *asset.Service, findin
 	server := httptest.NewServer(mux)
 	client := safenet.NewInternal(10 * time.Second)
 	readCtx, cancel := context.WithCancel(ctx)
+	stop := make(chan struct{})
+	var once sync.Once
 	reads := &soakReadSamples{times: map[string][]float64{}, errors: map[string]int{}}
 	var group errgroup.Group
 	for _, route := range []string{"/api/assets?limit=25", "/api/findings?limit=25", "/api/findings/summary", "graph"} {
@@ -447,6 +570,8 @@ func envelopeReads(t *testing.T, ctx context.Context, inv *asset.Service, findin
 			defer ticker.Stop()
 			for {
 				select {
+				case <-stop:
+					return nil
 				case <-readCtx.Done():
 					return nil
 				case <-ticker.C:
@@ -483,10 +608,23 @@ func envelopeReads(t *testing.T, ctx context.Context, inv *asset.Service, findin
 					message = readErr.Error()
 				}
 				trace.write(map[string]any{"event": "read", "route": route, "seconds": time.Since(start).Seconds(), "error": message})
+				if readErr != nil {
+					trace.readFailures.Add(1)
+				}
 			}
 		})
 	}
-	return func() { cancel(); require.NoError(t, group.Wait()); server.Close(); r.Reads = reads.report() }
+	return func() {
+		once.Do(func() {
+			trace.write(map[string]any{"event": "readers_stop_requested"})
+			close(stop)
+			defer cancel()
+			require.NoError(t, group.Wait())
+			server.Close()
+			r.Reads = reads.report()
+			trace.write(map[string]any{"event": "readers_stopped"})
+		})
+	}
 }
 
 func envelopeBootstrapRuntime(t *testing.T, ctx context.Context, app *db.CH) perfassurance.WorkerRuntime {
@@ -505,6 +643,46 @@ func envelopeBootstrapRuntime(t *testing.T, ctx context.Context, app *db.CH) per
 	return manifest
 }
 
+// An audit's At is its start, never its proof completion. A deletion-reduced
+// corpus, partial scan or later successful audit cannot establish this witness.
+func envelopeTimelyWitness(a envelopeFreshnessAudit, completed, deadline time.Time, expected int) bool {
+	return expected > 0 && !deadline.IsZero() && a.Wave >= 2 && a.Wave != 4 &&
+		a.Complete && a.Error == "" && a.Expected == expected && a.Matched == expected &&
+		a.Missing == 0 && a.Stale == 0 && !a.At.Before(deadline.Add(-30*time.Minute)) && !completed.Before(a.At) && !completed.After(deadline)
+}
+
+func TestEnvelopeTimelyWitness(t *testing.T) {
+	deadline := time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC)
+	base := envelopeFreshnessAudit{Wave: 2, At: deadline.Add(-time.Minute), Expected: 20000000, Matched: 20000000, Complete: true}
+	for _, tc := range []struct {
+		name      string
+		change    func(*envelopeFreshnessAudit)
+		completed time.Time
+		want      bool
+	}{
+		{"timely", func(*envelopeFreshnessAudit) {}, deadline.Add(-time.Second), true},
+		{"at deadline", func(*envelopeFreshnessAudit) {}, deadline, true},
+		{"audit predates change", func(a *envelopeFreshnessAudit) { a.At = deadline.Add(-31 * time.Minute) }, deadline, false},
+		{"completion predates audit", func(*envelopeFreshnessAudit) {}, deadline.Add(-2 * time.Minute), false},
+		{"late despite early start", func(*envelopeFreshnessAudit) {}, deadline.Add(time.Nanosecond), false},
+		{"partial", func(a *envelopeFreshnessAudit) { a.Complete = false }, deadline, false},
+		{"deletion reduced", func(a *envelopeFreshnessAudit) { a.Wave = 4; a.Expected--; a.Matched-- }, deadline, false},
+		{"deletion full", func(a *envelopeFreshnessAudit) { a.Wave = 4 }, deadline, false},
+		{"wrong expected", func(a *envelopeFreshnessAudit) { a.Expected-- }, deadline, false},
+		{"missing", func(a *envelopeFreshnessAudit) { a.Missing = 1; a.Matched-- }, deadline, false},
+		{"stale", func(a *envelopeFreshnessAudit) { a.Stale = 1; a.Matched-- }, deadline, false},
+		{"error", func(a *envelopeFreshnessAudit) { a.Error = "cancelled" }, deadline, false},
+		{"unchanged", func(a *envelopeFreshnessAudit) { a.Wave = 1 }, deadline, false},
+		{"reappearance", func(a *envelopeFreshnessAudit) { a.Wave = 5 }, deadline, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := base
+			tc.change(&a)
+			require.Equal(t, tc.want, envelopeTimelyWitness(a, tc.completed, deadline, 20000000))
+		})
+	}
+}
+
 func envelopeCorrelationRules() []correlate.Rule {
 	return []correlate.Rule{
 		correlate.DNSPointsTo{}, correlate.IAMCanAssume{}, correlate.GCPImpersonation{}, correlate.EC2InstanceProfile{}, correlate.ExecutesAs{}, correlate.DeploysTo{},
@@ -512,4 +690,48 @@ func envelopeCorrelationRules() []correlate.Rule {
 		correlate.SharedSecurityGroup{}, correlate.GCPFirewallApplies{}, correlate.GCPFirewallReachability{}, correlate.K8sServiceTargets{}, correlate.InternetReachability{},
 		correlate.FederationTrust{}, correlate.GCPWorkloadIdentity{}, correlate.IRSATrust{}, correlate.K8sPodServiceAccount{}, &correlate.CIAccess{}, correlate.IAMEffectivePermissions{},
 		correlate.SecretAccess{}, correlate.DataClassification{}, correlate.HumanIdentityFederation{}}
+}
+
+// envelopeGraphContext gives enrichment the graph inputs the worker reads in
+// production (cmd/graph ladybugGraphCtx), without its ClickHouse fallback: a
+// node the graph does not hold is unmeasured, so the last value carries forward.
+type envelopeGraphContext struct{ graph *graphstore.Service }
+
+func (g envelopeGraphContext) signals(ctx context.Context, id string) (graphstore.NodeSignals, error) {
+	if !g.graph.Ready() {
+		return graphstore.NodeSignals{}, graphstore.ErrLadybugUnavailable
+	}
+	sig, err := g.graph.TryNodeSignals(ctx, id)
+	if err == nil && sig.InternetHops == graphstore.ReachUnknown {
+		err = fmt.Errorf("envelope graph context: %s is not a loaded node", id)
+	}
+	return sig, err
+}
+
+func (g envelopeGraphContext) IsExposedEdge(ctx context.Context, id string) (bool, error) {
+	sig, err := g.signals(ctx, id)
+	return sig.Exposed, err
+}
+
+func (g envelopeGraphContext) PrivescBucket(ctx context.Context, id string) (string, error) {
+	sig, err := g.signals(ctx, id)
+	return enrichcache.PrivescBucketFor(sig.PrivescCount), err
+}
+
+func (g envelopeGraphContext) InternetHops(ctx context.Context, id string) (int, bool, error) {
+	sig, err := g.signals(ctx, id)
+	return sig.InternetHops, err == nil, nil
+}
+
+func (g envelopeGraphContext) SignalGeneration() (uint64, bool) { return g.graph.SignalGeneration() }
+
+func (g envelopeGraphContext) TakeSignalDelta(since uint64) ([]string, uint64, bool) {
+	return g.graph.TakeSignalDelta(since)
+}
+
+type envelopeLoadSetMarker struct{ svc *loadset.Service }
+
+func (m envelopeLoadSetMarker) LoadSetState(ctx context.Context) (uint64, bool, error) {
+	st, err := m.svc.State(ctx)
+	return st.Version, st.WritesOpen, err
 }

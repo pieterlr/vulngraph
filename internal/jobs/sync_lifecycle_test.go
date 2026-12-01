@@ -13,6 +13,7 @@ import (
 
 	"github.com/vulngraph/vulngraph/internal/app/asset"
 	"github.com/vulngraph/vulngraph/internal/app/ciem"
+	"github.com/vulngraph/vulngraph/internal/app/connector"
 	"github.com/vulngraph/vulngraph/internal/app/finding"
 	"github.com/vulngraph/vulngraph/internal/app/forget"
 	"github.com/vulngraph/vulngraph/internal/checks"
@@ -87,7 +88,7 @@ func TestReconcileResolvedFindings(t *testing.T) {
 		{ID: "elsewhere", Source: "cspm", ResourceID: "i-9"},                    // resource not checked → untouched
 	}}
 
-	reconcileResolvedFindings(context.Background(), svc, nil, targets, emitted, false)
+	reconcileResolvedFindings(context.Background(), svc, nil, targets, findingIDs(emitted), false)
 
 	ids := make([]string, len(svc.resolved))
 	for i, f := range svc.resolved {
@@ -117,7 +118,7 @@ func TestReconcileResolvedFindings_IaCTerraformReconciled(t *testing.T) {
 		{ID: "ghas", Source: "github_ghas", ResourceID: "org/repo"},                // provider-native → untouched
 	}}
 
-	reconcileResolvedFindings(context.Background(), svc, nil, targets, emitted, false)
+	reconcileResolvedFindings(context.Background(), svc, nil, targets, findingIDs(emitted), false)
 
 	ids := make([]string, len(svc.resolved))
 	for i, f := range svc.resolved {
@@ -410,6 +411,33 @@ func TestRecordDeletionSignal_UnknownCandidatesPublishNoZero(t *testing.T) {
 		"the collector still ran, so its proven enumerations are still stamped")
 }
 
+// A per-repository scope licenses deletion for that repository's declared rows
+// only: not a sibling repository's, not a row stored without a repository, and
+// not the repository's rows of another kind. It is also not published per
+// scope, where one series per repository would be thousands per connector.
+func TestPerRepositoryScopeCoversOnlyItsRepository(t *testing.T) {
+	res := collect.Result{}
+	res.MarkComplete("org/a/github:declared-k8s", []string{"declared_k8s_workload"}, 0)
+	res.MarkComplete("123/github:repos", []string{"github_repo"}, 2)
+	stored := map[string]connector.StoredAssetHash{
+		"declared_k8s_workload:org/a:deploy.yaml:deployment/x/api":   {AssetType: "declared_k8s_workload", Region: "org/a"},
+		"declared_k8s_workload:org/b:deploy.yaml:deployment/x/api":   {AssetType: "declared_k8s_workload", Region: "org/b"},
+		"declared_k8s_workload:org/a:legacy.yaml:deployment/x/api":   {AssetType: "declared_k8s_workload"},
+		"declared_tf_resource:org/a:aws_iam_role.app":                {AssetType: "declared_tf_resource", Region: "org/a"},
+		"declared_image_build:org/a:ghcr.io/org/api":                 {AssetType: "declared_image_build", Region: "org/a"},
+		"declared_cloud_identity:org/a:a.md:arn:aws:iam::1:role/app": {AssetType: "declared_cloud_identity", Region: "org/a"},
+	}
+
+	decision := findDeletedAssets(stored, nil, coveredScopes(res.CompletedEnumerations))
+
+	require.Equal(t, []string{"declared_k8s_workload:org/a:deploy.yaml:deployment/x/api"}, decision.Deleted)
+
+	m := obs.New()
+	recordDeletionSignal(m, "conn-1", res, 0, false, time.Now())
+	require.Equal(t, 1, testutil.CollectAndCount(m.Registry(), "graph_sync_scope_last_complete_timestamp_seconds"),
+		"only the installation-wide scope is stamped")
+}
+
 // TestReconcileResolvedFindings_BatchesAtReconcileBatch is the anti-regression
 // guard on the N+1: reconcileBatch was 100, which meant one whole-table
 // ClickHouse scan per 100 assets — a very high call volume reading a large
@@ -541,7 +569,7 @@ func TestEvaluateForget_DropsDeliveryMismatchNotConnectorPartial(t *testing.T) {
 
 	f := &fakeScopeForgetter{}
 	m := obs.New()
-	evaluateForget(context.Background(), f, m, "conn-1", res, time.Now())
+	evaluateForget(context.Background(), f, m, "conn-1", res, time.Now(), true)
 
 	// forget.Sweep has no Partial field — res.Partial=true above proves
 	// nothing stops the eu-west-1 scope from reaching Evaluate despite it.

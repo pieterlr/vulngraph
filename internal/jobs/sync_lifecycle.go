@@ -30,22 +30,20 @@ type findingLifecycler interface {
 	Resolve(ctx context.Context, findings []finding.Finding, reason finding.ResolutionReason) error
 }
 
-// reconcileBatch is how many resource IDs are diffed per ByResourceIDs call.
+// reconcileBatch is how many resource IDs are diffed per candidate read.
 //
-// Sized from the read's cost profile, not a result cap. ByResourceIDs
-// cannot prune on the IN-list: `findings`'s ordering means the resource_id bloom
-// filter matches nearly every granule, so the query scans the whole table
-// regardless of batch size and per-call cost is roughly fixed — the only lever on
-// total ClickHouse load is making fewer calls. Capped at 1000 rather than higher
-// because of Go-side result size and ClickHouse memory per in-flight call,
-// multiplied by the client's concurrency slots.
+// The production projection uses source-key pruning and reads only lifecycle
+// fields. A populated source can still scan many resource bloom granules;
+// batching amortizes those scans. Keep the existing1000-resource bound on
+// input/result materialization and the explicit candidate-overflow error.
 //
 // MUST NOT be raised while ByResourceIDs has a silent row cap — that combination
 // converts occasional truncation into systematic truncation.
 const reconcileBatch = 1000
 
 // reconcileResolvedFindings implements the finding lifecycle's resolution edge:
-// the check registry just ran against targets and emitted `emitted`. Any stored
+// the check registry just ran against targets and emitted the findings in
+// emittedIDs. Any stored
 // OPEN check-registry finding (source "cspm" — CSPM/CIEM/RBAC all record under
 // it) on those resources that was NOT re-emitted no longer reproduces — mark it
 // resolved. Absence is only meaningful for resources the checks actually ran on,
@@ -77,15 +75,11 @@ const reconcileBatch = 1000
 // may depend on the family that failed. Its absence after a partial collection
 // is not evidence of a fix, so it is withheld. CIEM additionally requires a
 // complete per-principal permission observation even when the family succeeded.
-func reconcileResolvedFindings(ctx context.Context, svc findingLifecycler, registry *checks.Registry, targets []asset.Asset, emitted []finding.Finding, partial bool) {
+func reconcileResolvedFindings(ctx context.Context, svc findingLifecycler, registry *checks.Registry, targets []asset.Asset, emittedIDs map[string]bool, partial bool) {
 	if len(targets) == 0 {
 		return
 	}
 	logger := log.FromContext(ctx)
-	emittedIDs := make(map[string]bool, len(emitted))
-	for _, f := range emitted {
-		emittedIDs[f.ID] = true
-	}
 	targetByID := make(map[string]asset.Asset, len(targets))
 	checkedPods := map[string][]asset.Asset{} // workload asset ID → its pods in targets
 	for _, a := range targets {
@@ -103,7 +97,7 @@ func reconcileResolvedFindings(ctx context.Context, svc findingLifecycler, regis
 		for _, a := range targets[start:end] {
 			ids = append(ids, a.ID)
 		}
-		stored, err := svc.ByResourceIDs(ctx, ids)
+		stored, err := resolutionCandidates(ctx, svc, ids)
 		if err != nil {
 			logger.Warn().Err(err).Msg("sync: lifecycle reconcile read failed (batch skipped)")
 			continue
@@ -332,6 +326,10 @@ func recordDeletionSignal(m *obs.Metrics, connectorID string, res collect.Result
 	if len(res.CompletedEnumerations) > 0 {
 		scopes := make([]obs.ScopeCompletion, 0, len(res.CompletedEnumerations))
 		for _, se := range res.CompletedEnumerations {
+			// One gauge series per repository would be thousands per connector.
+			if sc, ok := forget.ParseScope(se.Scope); ok && sc.Family.PerRepository {
+				continue
+			}
 			scopes = append(scopes, obs.ScopeCompletion{Scope: se.Scope, Count: se.Count})
 		}
 		m.ObserveScopeCompletions(connectorID, scopes, float64(at.Unix()))
@@ -369,11 +367,22 @@ func recordDeletionSignal(m *obs.Metrics, connectorID string, res collect.Result
 // checkDelivered below closes that gap directly, at the scope it actually
 // concerns, instead of treating every scope in the connector as suspect because
 // any family anywhere failed.
-func evaluateForget(ctx context.Context, f scopeForgetter, m *obs.Metrics, connectorID string, res collect.Result, sweepStart time.Time) {
+//
+// stamped says this sweep's inventory write reached ClickHouse
+// (asset.Service.IngestStamped). The decision reads "last_seen older than this
+// sweep" as absence, so a sweep that left its write out is not evaluated at
+// all: its live assets still carry the previous write's stamp and would every
+// one of them count as absent. The next sweep that writes evaluates instead.
+func evaluateForget(ctx context.Context, f scopeForgetter, m *obs.Metrics, connectorID string, res collect.Result, sweepStart time.Time, stamped bool) {
 	if f == nil || len(res.CompletedEnumerations) == 0 {
 		return
 	}
 	logger := log.FromContext(ctx)
+	if !stamped {
+		logger.Debug().Str("connector_id", connectorID).
+			Msg("forget: this sweep wrote no observations — scope evaluation left to the next sweep that does")
+		return
+	}
 	delivered := deliveredCounts(res.Assets)
 	scopes := make([]forget.ScopeEnumeration, 0, len(res.CompletedEnumerations))
 	for _, se := range res.CompletedEnumerations {

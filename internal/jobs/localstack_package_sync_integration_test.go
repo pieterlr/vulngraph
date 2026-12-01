@@ -225,7 +225,7 @@ func verifyMixedScoring(t *testing.T, ctx context.Context, pool *pgxpool.Pool, c
 	workers := river.NewWorkers()
 	scorer := enrich.NewService(findings, enrich.NewSignalCHRepo(ch), []enrich.Source{enrich.BaseSeverity{}, enrich.KEV{}, enrich.ExposureType{}})
 	river.AddWorker(workers, &EnrichWorker{findings: newEnrichFindingFetcher(findings), enrich: scorer, cache: cache})
-	river.AddWorker(workers, newEnrichSweepWorker(findings, cache))
+	river.AddWorker(workers, newEnrichSweepWorker(findings, cache, nil, nil))
 	river.AddWorker(workers, &VMVulnWorker{assets: inv, findings: findings})
 	river.AddWorker(workers, &BaseImageWorker{assets: inv, findings: findings})
 	river.AddWorker(workers, &KEVWorker{})

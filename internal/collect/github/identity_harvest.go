@@ -20,7 +20,8 @@ const (
 // harvestExtensions are the file types swept for cloud identifiers. Broad on
 // purpose: it does not matter which tool wrote the file — IAM policy JSON,
 // Terraform, CDK, Helm/k8s YAML, and deploy-glue shell scripts all name
-// identities the same way.
+// identities the same way. Dockerfiles are fetched too (isDockerfile), under
+// the same cap, as build recipes only: nothing is harvested from them.
 var harvestExtensions = map[string]bool{
 	".tf": true, ".tfvars": true, ".json": true, ".yaml": true, ".yml": true,
 	".ts": true, ".js": true, ".py": true, ".sh": true, ".tpl": true,
@@ -70,6 +71,8 @@ func (c *Collector) collectRepoHarvest(ctx context.Context, baseURL, token strin
 			defer wg.Done()
 			defer func() {
 				if rec := recover(); rec != nil {
+					repositoryCache(ctx).markIncomplete()
+					repositoryCache(ctx).degrade(coverageUnknown, kindImageBuild, kindCloudIdentity)
 					logger.Error().Interface("panic", rec).Str("repo", r.FullName).Msg("repo harvest panicked; skipped")
 				}
 			}()
@@ -83,21 +86,36 @@ func (c *Collector) collectRepoHarvest(ctx context.Context, baseURL, token strin
 			now := time.Now()
 			var repoAssets []asset.Asset
 
-			// imageFirstPath keeps the alphabetically first file naming each
-			// image so the evidence path is stable across syncs (map iteration
-			// order is not).
-			imageFirstPath := map[string]string{}
+			// The strongest evidence per image, so the row does not depend on
+			// the order the files are visited in.
+			images := map[string]imageEvidence{}
+			noteImage := func(img string, ev imageEvidence) {
+				if prev, ok := images[img]; !ok || ev.stronger(prev) {
+					images[img] = ev
+				}
+			}
+			var dockerfiles []string
 			for p, content := range files {
+				if isDockerfile(p) {
+					if isBuildRecipe(content) {
+						dockerfiles = append(dockerfiles, p)
+					}
+					continue
+				}
 				if ids := iac.HarvestIdentities([]byte(content)); len(ids) > 0 {
 					repoAssets = append(repoAssets, iac.ProjectDeclaredIdentities(ids, r.FullName, p, now)...)
 				}
+				for img, ev := range imageBuildSites(p, content, r.FullName) {
+					noteImage(img, ev)
+				}
 				for _, img := range HarvestImageRefs([]byte(content)) {
-					if prev, ok := imageFirstPath[img]; !ok || p < prev {
-						imageFirstPath[img] = p
-					}
+					noteImage(img, imageEvidence{Kind: evidenceReference, Path: p})
 				}
 			}
-			imgs := projectDeclaredImageBuilds(imageFirstPath, r.FullName, now)
+			if len(images) > harvestMaxImagesPerRepo {
+				repositoryCache(ctx).degrade(coveragePartial, kindImageBuild)
+			}
+			imgs := projectDeclaredImageBuilds(images, dockerfiles, r.FullName, now)
 			repoAssets = append(repoAssets, imgs...)
 
 			mu.Lock()
@@ -124,12 +142,15 @@ func (c *Collector) collectRepoHarvest(ctx context.Context, baseURL, token strin
 // fetchHarvestFiles lists a repo's tree once and returns the contents of as
 // many candidate files as the cap allows.
 func (c *Collector) fetchHarvestFiles(ctx context.Context, baseURL, token string, r repo) map[string]string {
+	cache := repositoryCache(ctx)
 	tree, ok := c.repoTree(ctx, baseURL, token, r)
-	if !ok {
+	if !ok || tree.Tree == nil {
+		cache.degrade(coverageUnknown, kindImageBuild, kindCloudIdentity)
 		return nil
 	}
 	logger := log.FromContext(ctx)
 	if tree.Truncated {
+		cache.degrade(coveragePartial, kindImageBuild, kindCloudIdentity)
 		logger.Warn().Str("repo", r.FullName).Msg("repo harvest: repo tree truncated by GitHub — some files not swept")
 	}
 
@@ -143,26 +164,34 @@ func (c *Collector) fetchHarvestFiles(ctx context.Context, baseURL, token string
 			capped++
 			continue
 		}
-		if content, ok := c.fetchFileContent(ctx, baseURL, token, r, e.Path); ok {
-			files[e.Path] = content
+		content, ok := c.fetchFileContent(ctx, baseURL, token, r, e.Path)
+		if !ok {
+			cache.degrade(coveragePartial, kindImageBuild, kindCloudIdentity)
+			continue
 		}
+		files[e.Path] = content
 	}
 	if capped > 0 {
+		cache.markIncomplete()
+		cache.degrade(coveragePartial, kindImageBuild, kindCloudIdentity)
 		logger.Warn().Str("repo", r.FullName).Int("cap", harvestMaxFiles).Int("skipped", capped).
 			Msg("repo harvest: content-fetch cap hit — those files' identifiers not read")
 	}
 	return files
 }
 
-// harvestCandidate reports whether a repo path is worth fetching.
+// harvestCandidate reports whether a repo path is worth fetching. build/ is
+// skipped as generated output, except for a Dockerfile: build/Dockerfile and
+// build/package/Dockerfile are where many repositories keep the recipe.
 func harvestCandidate(p string) bool {
 	if isTestFixturePath(p) {
 		return false
 	}
+	dockerfile := isDockerfile(p)
 	for _, seg := range strings.Split(p, "/") {
-		if harvestSkipDirs[seg] {
+		if harvestSkipDirs[seg] && (!dockerfile || seg != "build") {
 			return false
 		}
 	}
-	return harvestExtensions[strings.ToLower(path.Ext(p))]
+	return dockerfile || harvestExtensions[strings.ToLower(path.Ext(p))]
 }

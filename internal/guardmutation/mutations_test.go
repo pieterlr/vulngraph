@@ -124,14 +124,14 @@ var mutations = []Mutation{
 	{
 		Guard: "TestPressureDeferredHeavyDoesNotReserveAnEmptySlot", Pkg: "./internal/worklimit",
 		File: "internal/worklimit/wait.go",
-		Old:  "\t\tdelete(c.waiting, class)\n", New: "",
+		Old:  "\tdelete(c.waiting, ticket)\n", New: "",
 		Why: "a snoozed job cannot leave a drain reservation that blocks useful work while no live heavy waiter exists",
 	},
 	{
 		Guard: "TestCapacityMiddlewareDefersBeforeCollectorAndPreservesRealErrors", Pkg: "./internal/jobs",
 		File: "internal/jobs/capacity.go",
-		Old:  "\t\terr = m.controller.Run(ctx, class, inner)\n",
-		New:  "\t\t_ = class\n\t\terr = inner(ctx)\n",
+		Old:  "\t\terr = m.controller.RunKeyedBefore(ctx, class, latestStart, heldKey(job), inner)\n",
+		New:  "\t\t_, _ = class, latestStart\n\t\terr = inner(ctx)\n",
 		Why:  "bypassing admission lets a collector allocate its complete Result while resource pressure says to wait",
 	},
 	{
@@ -196,9 +196,9 @@ var mutations = []Mutation{
 	{
 		Guard: "TestEnrichCancellationCannotPublishDegradedOutput", Pkg: "./internal/app/enrich",
 		File: "internal/app/enrich/service.go",
-		Old:  "if err := ctx.Err(); err != nil {\n\t\treturn Score{}, fmt.Errorf(\"Enrich: evaluation interrupted: %w\", err)",
-		New:  "if err := ctx.Err(); false {\n\t\treturn Score{}, fmt.Errorf(\"Enrich: evaluation interrupted: %w\", err)",
-		Why:  "allows write budgets to publish a degraded score after cancellation interrupted its evaluation",
+		Old:  "if err := ctx.Err(); err != nil {\n\t\treturn preparedEnrichment{}, fmt.Errorf(\"Enrich: evaluation interrupted: %w\", err)",
+		New:  "if err := ctx.Err(); false {\n\t\treturn preparedEnrichment{}, fmt.Errorf(\"Enrich: evaluation interrupted: %w\", err)",
+		Why:  "allows a canceled evaluation to appear successful to batch preparation",
 	},
 
 	{
@@ -569,6 +569,22 @@ var mutations = []Mutation{
 			"privesc chain and leaves the weakly-held role at the start — the remediation target — unelevated",
 	},
 	{
+		Guard: "TestClaimEdgeTypesAreNeverWalked", Pkg: "./internal/graphschema",
+		File: "internal/graphschema/graphschema.go",
+		Old:  "{Type: \"claims_identity\", Tier: TierUnsynced, Claim: true, Dir: DirForward,",
+		New:  "{Type: \"claims_identity\", Tier: TierUnsynced, Weight: defaultWeight, Dir: DirForward,",
+		Why: "an annotation the role's trust policy refuses is not an identity the workload runs as: registered as an " +
+			"ordinary edge type it is walked forward by the blast radius and carries a risk weight",
+	},
+	{
+		Guard: "TestExecutesAs_RefusedClaimIsNotReachableThroughTheServiceAccount", Pkg: "./internal/app/correlate",
+		File: "internal/app/correlate/executes_as.go",
+		Old:  "\t\t\t\t\tedgeType = EdgeClaimsIdentity\n",
+		New:  "\t\t\t\t\tedgeType = EdgeExecutesAs\n",
+		Why: "a ServiceAccount in dev annotated with a prod-admin role that admits only prod:admin must not put that " +
+			"role within reach: emitted as executes_as, the refused claim is a Reach edge like a confirmed one",
+	},
+	{
 		Guard: "TestBFSRiskDoesNotFlowBackwards", Pkg: "./internal/app/graphstore",
 		File: "internal/app/graphstore/bfs.go",
 		Old: "\t\tswitch graphschema.DirectionFor(e.EdgeType) {\n" +
@@ -926,7 +942,7 @@ var mutations = []Mutation{
 		Guard: "TestWorkerWiresEveryJobsDep",
 		Pkg:   "./internal/jobs",
 		File:  "cmd/graph/worker.go",
-		Old:   "\t\tDriftAnalysis:  driftAnalysis,\n",
+		Old:   "\t\tDriftAnalysis: driftAnalysis,\n",
 		New:   "",
 		Why:   "a Deps field the binary forgets to pass silently disables the worker gated on it — Deps.Profiles was exactly this",
 	},
@@ -1109,10 +1125,17 @@ var mutations = []Mutation{
 	},
 	{
 		Guard: "TestSyncWorkerCarriesSuppressions", Pkg: "./internal/jobs",
-		File: "internal/jobs/sync.go",
-		Old:  "\t\t\tcarrySuppressions(ctx, w.suppressions, found)\n",
+		File: "internal/jobs/sync_findings.go",
+		Old:  "\t\tcarrySuppressions(ctx, carrier, chunk)\n",
 		New:  "",
 		Why:  "a check split (aws-s3-public-bucket into public read/write) would resolve the suppressed finding and open an unsuppressed one, so an accepted exception comes back at full severity",
+	},
+	{
+		Guard: "TestSyncOffersOnlyObservedChangesForEnrichment", Pkg: "./internal/jobs",
+		File: "internal/jobs/sync.go",
+		Old:  "\t\tres.Findings = nil\n\t\tenqueueObservedChanges(ctx, w.findings, recorded.changes)\n\t}\n",
+		New:  "\t\tenqueueEnrichIfCapacity(ctx, res.Findings)\n\t\tres.Findings = nil\n\t\tenqueueObservedChanges(ctx, w.findings, recorded.changes)\n\t}\n",
+		Why:  "a no-change sweep that offers every provider finding again fills the bounded pending table with work the change-gate discards, and the findings that did change wait for a key sweep",
 	},
 	{
 		Guard: "TestNoCollectorJudgesNXDOMAIN", Pkg: "./internal/collect/aws",
@@ -2165,15 +2188,15 @@ var mutations = []Mutation{
 	{
 		Guard: "TestEveryQueueConsumingClientDisablesTheReindexer", Pkg: "./internal/jobs",
 		File: "internal/jobs/client.go",
-		Old:  "\t\tPeriodicJobs:      buildPeriodicJobs(cfg),\n\t\tReindexerSchedule: reindexerSchedule,\n",
-		New:  "\t\tPeriodicJobs:      buildPeriodicJobs(cfg),\n",
+		Old:  "\t\tPeriodicJobs:         buildPeriodicJobs(cfg),\n\t\tReindexerSchedule:    reindexerSchedule,\n",
+		New:  "\t\tPeriodicJobs:         buildPeriodicJobs(cfg),\n",
 		Why:  "a queue-consuming client that leaves River's reindexer on runs it concurrently with the other pods' copies",
 	},
 	{
 		Guard: "TestEveryElectableClientConfiguresSoftStopTimeout", Pkg: "./internal/jobs",
 		File: "internal/jobs/client.go",
-		Old:  "\t\tReindexerSchedule: reindexerSchedule,\n\t\tSoftStopTimeout:   scannerSoftStopTimeout,\n",
-		New:  "\t\tReindexerSchedule: reindexerSchedule,\n",
+		Old:  "\t\tReindexerSchedule:    reindexerSchedule,\n\t\tSoftStopTimeout:      scannerSoftStopTimeout,\n",
+		New:  "\t\tReindexerSchedule:    reindexerSchedule,\n",
 		Why: "a queue-consuming client with no SoftStopTimeout hard-cancels every in-flight job the instant " +
 			"SIGTERM arrives (river.Config's default), so every deploy — not just a crash — kills whatever " +
 			"was running and forces a full retry, no matter how close to finishing, which can surface as " +
@@ -2549,6 +2572,20 @@ var mutations = []Mutation{
 		New:  "\t\tkept := 0\n",
 		Why: "a rejected CODEOWNERS batch writes the repo asset without its codeowners key, erasing the stored " +
 			"rules — \"not read\" becomes \"nobody owns it\" until the next good sweep",
+	},
+	{
+		Guard: "TestDerivationInputsPinned", Pkg: "./internal/collect/github",
+		File: "internal/collect/github/image_harvest.go",
+		Old:  "const harvestMaxImagesPerRepo = 100", New: "const harvestMaxImagesPerRepo = 200",
+		Why: "a change to what is derived from a repository, shipped without reviewing derivationVersion, keeps " +
+			"serving the old rows for every repository whose tree does not change",
+	},
+	{
+		Guard: "TestCorpusSourceAlertsOutlastTheRefreshInterval", Pkg: "./internal/obs",
+		File: "internal/obs/metrics.go",
+		Old:  "const corpusSourceTTL = 5 * time.Minute", New: "const corpusSourceTTL = 10 * time.Minute",
+		Why: "whole-table metric sources refreshed no faster than the alerts' 10m windows let an alert evaluate " +
+			"without a refreshed reading, so it can miss a real backlog or flap",
 	},
 	{
 		Guard: "TestCollect_SameNameTwoZones", Pkg: "./internal/collect/gcp",
@@ -3558,10 +3595,75 @@ var mutations = []Mutation{
 	{
 		Guard: "TestImageVulnWorker_FailedScanKeepsLastKnownPackagesLive", Pkg: "./internal/jobs",
 		File: "internal/jobs/imagevuln_coverage.go",
-		Old:  "		n, err := w.restampPackageEdges(ctx, running)\n",
-		New:  "		n, err := w.restampPackageEdges(ctx, nil)\n",
+		Old:  "		n, err := w.restampPackageEdges(imageRestampLoadSet(ctx, start/imageEdgeBatch), running)\n",
+		New:  "		n, err := w.restampPackageEdges(imageRestampLoadSet(ctx, start/imageEdgeBatch), nil)\n",
 		Why: "a running image that cannot be scanned lets its runs_package edges age out, and every CVE on " +
 			"its packages is resolved resource_gone while it still runs",
+	},
+	// ── load-set marker: the gate in front of the load digest ─────────
+	{
+		Guard: "TestGate_OpenWriteIntentForcesTheRead", Pkg: "./internal/app/graphstore",
+		File: "internal/app/graphstore/service_gate.go",
+		Old:  "	if loaded == 0 || version != loaded || writesOpen {\n",
+		New:  "	if loaded == 0 || version != loaded {\n",
+		Why: "the version only moves after a write completes, so a worker that ignores open intents takes the " +
+			"cheap path over a load that saw half a write, and never revisits it if the writer died",
+	},
+	{
+		Guard: "TestGate_SafetyIntervalForcesTheRead", Pkg: "./internal/app/graphstore",
+		File: "internal/app/graphstore/service_gate.go",
+		Old:  "	return now.Sub(time.Unix(0, s.lastLoadAt.Load())) < LoadSetSafetyInterval\n",
+		New:  "	return true\n",
+		Why: "rows age out of the load set with no writer and no bump; without the unconditional read an " +
+			"edge nobody re-stamps is served until the worker restarts",
+	},
+	{
+		Guard: "TestPublishFindingRisk_OlderRunCannotBecomeActiveAfterANewerSkip", Pkg: "./internal/app/asset",
+		File: "internal/app/loadset/service.go",
+		Old:  "		if found && seq != 0 && row.Seq > seq {\n",
+		New:  "		if false {\n",
+		Why: "a skipped publication writes no generation, so an older overlapping sweep that publishes afterwards " +
+			"becomes the highest generation and serves its older, possibly lower, risk",
+	},
+	{
+		Guard: "TestPublishFindingRisk_NewerRunPublishesWhileOlderIsInFlight", Pkg: "./internal/app/asset",
+		File: "internal/app/loadset/service.go",
+		Old:  "		if found && !row.Open && digest != nil && bytes.Equal(row.Digest, digest) {\n",
+		New:  "		if found && digest != nil && bytes.Equal(row.Digest, digest) {\n",
+		Why: "a restamp claimed while another run of the key is in flight lets that run's rows land last: for " +
+			"finding risk the older sweep's generation becomes active",
+	},
+	{
+		Guard: "TestIngestUnderLoadSetKeyBumpsOnlyOnChangedContent", Pkg: "./internal/app/asset",
+		File: "internal/app/asset/loadset_digest.go",
+		Old:  "	d.fieldMap(e.Properties)\n",
+		New:  "",
+		Why: "a digest that skips a loaded column calls a real change a restamp: an edge whose properties " +
+			"changed would never reach the graph until the safety interval",
+	},
+	{
+		Guard: "TestLeftOutRestampNeverReadsLiveAssetsAsAbsent", Pkg: "./internal/jobs",
+		File: "internal/jobs/sync_lifecycle.go",
+		Old:  "	if !stamped {\n",
+		New:  "	if false {\n",
+		Why: "a sync that left its unchanged rows unwritten re-stamped nothing, so the deletion decision " +
+			"reads every live asset of the connector as absent from the sweep",
+	},
+	{
+		Guard: "TestAssetSeenByALeftOutSweepIsNotConfirmedWhenItFirstGoesMissing", Pkg: "./internal/jobs",
+		File: "internal/app/forget/service.go",
+		Old:  "	confirmedBefore := sw.At.Add(-ConfirmWindow - StampLag - observationSkew)\n",
+		New:  "	confirmedBefore := sw.At.Add(-ConfirmWindow)\n",
+		Why: "last_seen trails the last sighting by up to the restamp write interval, so the first sweep that " +
+			"misses an asset reads hours of absence into one observation and, in enforce mode, tombstones it",
+	},
+	{
+		Guard: "TestRestampWindowCountsFromTheLastPhysicalWrite", Pkg: "./internal/app/loadset",
+		File: "internal/app/loadset/service.go",
+		Old:  "				if digest == nil || !w.begun.After(row.WrittenAt) {\n",
+		New:  "				if !w.begun.After(row.WrittenAt) {\n",
+		Why: "a restamp that wrote nothing would renew the write time, so a chain of left-out writes keeps " +
+			"claiming rows whose stamps have aged out of the liveness windows, and nothing writes them again",
 	},
 	{
 		Guard: "TestOpen_DefaultTransportBlocksPrivateRegistries", Pkg: "./internal/scanner/imagevuln",
@@ -4276,7 +4378,7 @@ var mutations = []Mutation{
 	},
 	{
 		Guard: "TestRecheckTimeDependent", Pkg: "./internal/jobs",
-		File: "internal/jobs/sync_recheck.go",
+		File: "internal/jobs/sync_resolution_candidates.go",
 		Old:  "\t\tif s.checkIDs[f.CheckID] {\n",
 		New:  "\t\tif true {\n",
 		Why: "the daily end-of-life re-check reconciles every open finding on the assets it touched, " +

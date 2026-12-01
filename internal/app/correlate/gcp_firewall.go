@@ -3,6 +3,7 @@ package correlate
 import (
 	"iter"
 	"slices"
+	"strings"
 
 	"github.com/vulngraph/vulngraph/internal/app/asset"
 )
@@ -71,10 +72,7 @@ func (GCPFirewallApplies) Edges(g Graph) iter.Seq[asset.Edge] {
 				if fw.AccountID == "" || fw.AccountID != inst.AccountID {
 					continue
 				}
-				if inst.Metadata["network"] != network {
-					continue
-				}
-				if !firewallTargets(fw, inst) {
+				if !firewallTargets(fw, inst) || !gceOnNetwork(inst, network) {
 					continue
 				}
 				if !yield(asset.Edge{
@@ -97,14 +95,17 @@ func (GCPFirewallApplies) Edges(g Graph) iter.Seq[asset.Edge] {
 // maxFirewallReachEdgesPerRule caps the instance→instance fan-out one firewall
 // rule may produce (governed × source instances). A permissive tag-based rule in
 // a large project is O(N²); the cap keeps a single rule from flooding the graph,
-// mirroring the applies_to O(N²) OOM lesson. Deterministic (instances iterate in
-// stable index order); truncation is logged by the caller via the edge count.
+// mirroring the applies_to O(N²) OOM lesson. Governed and source instances are
+// each sorted by ID before the cap applies, so the same inventory keeps the same
+// edges whatever order the view returns it in. Truncation is silent: pairs past
+// the cap are dropped without a log line or a marker on the edges kept.
 const maxFirewallReachEdgesPerRule = 2000
 
-// GCPFirewallReachability projects tag-based intra-VPC ingress into asset→asset
-// sg_allows_from edges — the GCP counterpart to SecurityGroupAllows. A firewall
-// rule that admits ingress from source-tagged instances means each governed
-// instance "permits ingress from" each source instance; that lateral adjacency
+// GCPFirewallReachability projects tag- and service-account-based intra-VPC
+// ingress into asset→asset sg_allows_from edges — the GCP counterpart to
+// SecurityGroupAllows. A firewall rule that admits ingress from instances it
+// names by source tag or source service account means each governed instance
+// "permits ingress from" each source instance; that lateral adjacency
 // is invisible today because gcp_firewall is never loaded into Ladybug as a node.
 // World-open ingress (0.0.0.0/0) is deliberately NOT emitted here — that is
 // internet exposure, owned by InternetReachability, not lateral movement.
@@ -132,13 +133,18 @@ func (GCPFirewallReachability) Edges(g Graph) iter.Seq[asset.Edge] {
 			if dir := fw.Metadata["direction"]; dir != "" && dir != "INGRESS" {
 				continue
 			}
+			if firewallDenies(fw) {
+				continue
+			}
 			sourceTags := splitValues(fw.Metadata["source_tags"])
-			if len(sourceTags) == 0 {
-				continue // no source tags → nothing to link laterally (world-open is InternetReachability's job)
+			sourceSAs := splitValues(fw.Metadata["source_sas"])
+			if len(sourceTags) == 0 && len(sourceSAs) == 0 {
+				continue // no instance sources → nothing to link laterally (world-open is InternetReachability's job)
 			}
 			network := fw.Metadata["network"]
 
-			// Source instances: SAME PROJECT, same network, network_tags ∩ source_tags.
+			// Source instances: SAME PROJECT, same network, and either
+			// network_tags ∩ source_tags or running as one of source_sas.
 			//
 			// firewallApplies guards the GOVERNED side below, but this loop builds the
 			// SOURCE side with its own comparison, so it needs the same project guard
@@ -149,8 +155,7 @@ func (GCPFirewallReachability) Edges(g Graph) iter.Seq[asset.Edge] {
 				if fw.AccountID == "" || fw.AccountID != inst.AccountID {
 					continue
 				}
-				if inst.Metadata["network"] == network &&
-					intersects(sourceTags, splitValues(inst.Metadata["network_tags"])) {
+				if firewallSources(sourceTags, sourceSAs, inst) && gceOnNetwork(inst, network) {
 					sources = append(sources, inst)
 				}
 			}
@@ -158,13 +163,19 @@ func (GCPFirewallReachability) Edges(g Graph) iter.Seq[asset.Edge] {
 				continue
 			}
 
+			var governed []asset.Asset
+			for _, inst := range g.GCEInstances() {
+				if firewallApplies(fw, inst) {
+					governed = append(governed, inst)
+				}
+			}
+			slices.SortFunc(sources, compareAssetID)
+			slices.SortFunc(governed, compareAssetID)
+
 			ports := fw.Metadata["allowed"]
 			count := 0
 		governedLoop:
-			for _, gov := range g.GCEInstances() {
-				if !firewallApplies(fw, gov) {
-					continue
-				}
+			for _, gov := range governed {
 				for _, src := range sources {
 					if src.ID == gov.ID {
 						continue
@@ -192,6 +203,15 @@ func (GCPFirewallReachability) Edges(g Graph) iter.Seq[asset.Edge] {
 	}
 }
 
+func compareAssetID(a, b asset.Asset) int { return strings.Compare(a.ID, b.ID) }
+
+// firewallDenies reports whether a rule is a DENY, read the way
+// toWorldFirewallRule reads it: a denied port summary, or the legacy
+// deny_world flag on rows that predate it.
+func firewallDenies(fw asset.Asset) bool {
+	return fw.Metadata["denied"] != "" || fw.Metadata["deny_world"] == "true"
+}
+
 // firewallApplies reports whether an INGRESS firewall rule governs an instance:
 // SAME PROJECT, same network, not disabled, and target tags either absent (whole
 // network) or overlapping the instance's network tags.
@@ -215,7 +235,7 @@ func firewallApplies(fw, inst asset.Asset) bool {
 		return false
 	}
 	fwNet := fw.Metadata["network"]
-	if fwNet == "" || fwNet != inst.Metadata["network"] {
+	if fwNet == "" {
 		return false
 	}
 	if fw.Metadata["disabled"] == "true" {
@@ -224,7 +244,7 @@ func firewallApplies(fw, inst asset.Asset) bool {
 	if dir := fw.Metadata["direction"]; dir != "" && dir != "INGRESS" {
 		return false
 	}
-	return firewallTargets(fw, inst)
+	return firewallTargets(fw, inst) && gceOnNetwork(inst, fwNet)
 }
 
 // firewallTargets applies a rule's target scoping to a same-network instance:
@@ -240,6 +260,16 @@ func firewallTargets(fw, inst asset.Asset) bool {
 		return true // applies to the whole network
 	}
 	return intersects(targets, splitValues(inst.Metadata["network_tags"]))
+}
+
+// firewallSources reports whether an instance is a source a rule names: it
+// carries one of the rule's source tags or runs as one of its source service
+// accounts, matched the way firewallTargets matches target_sas.
+func firewallSources(sourceTags, sourceSAs []string, inst asset.Asset) bool {
+	if sa := instanceServiceAccount(inst); sa != "" && slices.Contains(sourceSAs, sa) {
+		return true
+	}
+	return intersects(sourceTags, splitValues(inst.Metadata["network_tags"]))
 }
 
 func intersects(a, b []string) bool {

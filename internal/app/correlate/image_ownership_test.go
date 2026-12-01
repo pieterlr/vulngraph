@@ -1,6 +1,7 @@
 package correlate
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,7 +24,10 @@ func repoAsset(full string) asset.Asset {
 	return asset.Asset{ID: full, Type: "github_repo"}
 }
 
-func TestImageOwnership_TagFreeJoinIsHighConfidence(t *testing.T) {
+// A lone declarer is the best candidate, not a proven builder: the harvest
+// records any file naming the image (a gitops values file as readily as the
+// service repo's CI config), so the join is medium.
+func TestImageOwnership_TagFreeJoinLoneDeclarerIsMedium(t *testing.T) {
 	g := NewGraph([]asset.Asset{
 		liveImage("image/sha256:aaa", "eu.gcr.io/example-project-a/svc-alpha:0123456789abcdef0123456789abcdef01234567"),
 		declaredImage("example-corp/data_svc-alpha", "eu.gcr.io/example-project-a/svc-alpha", "helm/values.yaml"),
@@ -37,7 +41,8 @@ func TestImageOwnership_TagFreeJoinIsHighConfidence(t *testing.T) {
 	require.Equal(t, "container_image", e.SrcType)
 	require.Equal(t, "example-corp/data_svc-alpha", e.DstID)
 	require.Equal(t, "github_repo", e.DstType)
-	require.Equal(t, "high", e.Properties["confidence"])
+	require.Equal(t, "medium", e.Properties["confidence"])
+	require.Empty(t, e.Properties["declaring_repos"])
 	require.Equal(t, "image_ref", e.Properties["provenance"])
 	require.Equal(t, "helm/values.yaml", e.Properties["path"])
 	require.Equal(t, "correlate", e.Properties["origin"])
@@ -63,8 +68,9 @@ func TestImageOwnership_OneDeclarationCoversEveryDeployedTag(t *testing.T) {
 
 // Two repos naming the same image is real ambiguity (a shared deploy-config
 // repo alongside the service repo). Both edges are emitted so neither answer is
-// silently dropped, but the confidence says the join is no longer exact.
-func TestImageOwnership_TwoDeclaringReposDemoteToMedium(t *testing.T) {
+// silently dropped, but the confidence sits below a lone declarer's and the
+// edge carries how many repos share the claim.
+func TestImageOwnership_TwoDeclaringReposDemoteToLow(t *testing.T) {
 	g := NewGraph([]asset.Asset{
 		liveImage("image/sha256:aaa", "eu.gcr.io/example-project-a/web-frontend:fedcba9876543210fedcba9876543210fedcba98"),
 		declaredImage("example-corp/notifier", "eu.gcr.io/example-project-a/web-frontend", "a.yaml"),
@@ -75,7 +81,8 @@ func TestImageOwnership_TwoDeclaringReposDemoteToMedium(t *testing.T) {
 	edges := ImageOwnership{}.Correlate(g)
 	require.Len(t, edges, 2)
 	for _, e := range edges {
-		require.Equal(t, "medium", e.Properties["confidence"])
+		require.Equal(t, "low", e.Properties["confidence"])
+		require.Equal(t, "2", e.Properties["declaring_repos"])
 	}
 }
 
@@ -109,5 +116,41 @@ func TestNormalizeImageRef(t *testing.T) {
 		{"", ""},
 	} {
 		require.Equal(t, tc.want, asset.NormalizeImageRef(tc.in), tc.in)
+	}
+}
+
+// The staged path replays only declared types. The repo row is the edge's
+// destination, so the rule must declare github_repo to emit at all, and a repo
+// collected after its image and declaration must activate the rule.
+func TestImageOwnership_StagedFullAndPartial(t *testing.T) {
+	image := liveImage("image/sha256:aaa", "eu.gcr.io/example-project-a/svc-alpha:1.0")
+	declaration := declaredImage("example-corp/svc-alpha", "eu.gcr.io/example-project-a/svc-alpha", "helm/values.yaml")
+	repo := repoAsset("example-corp/svc-alpha")
+	rows := []asset.Asset{
+		image, declaration, repo,
+		liveImage("image/sha256:bbb", "eu.gcr.io/example-project-a/other:1.0"),
+		declaredImage("example-corp/other", "eu.gcr.io/example-project-a/other", "helm/values.yaml"),
+		repoAsset("example-corp/other"),
+	}
+	limits := DefaultStagedViewLimits()
+	limits.PageRows = 1
+	full := &fakeWriter{}
+	_, err := NewService(&stagedFakeLoader{fakeLoader: fakeLoader{assets: rows}}, full, []Rule{ImageOwnership{}}).WithStagedViews(limits).Correlate(context.Background())
+	require.NoError(t, err)
+	require.Len(t, full.got, 2)
+
+	for _, changed := range []asset.Asset{image, declaration, repo} {
+		t.Run("changed "+changed.Type, func(t *testing.T) {
+			partial := &fakeWriter{}
+			_, err := NewService(&stagedFakeLoader{fakeLoader: fakeLoader{assets: rows}}, partial, []Rule{ImageOwnership{}}).WithStagedViews(limits).PartialCorrelate(context.Background(), []string{changed.ID})
+			require.NoError(t, err)
+			if changed.Type != "container_image" {
+				require.ElementsMatch(t, full.got, partial.got, "a changed declaration or repo can alter any image's edge")
+				return
+			}
+			require.Len(t, partial.got, 1, "a changed image is graded against the declarations alone")
+			require.Contains(t, full.got, partial.got[0])
+			require.Equal(t, changed.ID, partial.got[0].SrcID)
+		})
 	}
 }

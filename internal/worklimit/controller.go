@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -21,40 +22,46 @@ const (
 	sampleInterval = 250 * time.Millisecond
 )
 
-type pending struct {
-	order uint64
-	live  int
-}
-
 // Controller is process-local: one instance must be shared by queues and graph
-// startup/recovery paths. Heavy phases drain other admitted work before starting.
+// startup/recovery paths. Heavy phases drain earlier work before starting.
 // This is deliberately conservative; larger containers do not silently permit
 // overlapping full graph replacements and correlation indexes.
 type Controller struct {
-	mu           sync.Mutex
-	read         func() (Sample, error)
-	now          func() time.Time
-	status       Status
-	paused       bool
-	active       map[uint64]context.CancelCauseFunc
-	classes      map[Class]int
-	waiting      map[Class]pending
-	next         uint64
-	heavy        Class
-	blockedAt    time.Time
-	lastTune     time.Time
-	tuneSample   Sample
-	waitOrder    uint64
-	lastDeferred time.Time
-	changed      chan struct{}
-	maxWait      time.Duration
+	mu            sync.Mutex
+	read          func() (Sample, error)
+	now           func() time.Time
+	status        Status
+	paused        bool
+	active        map[uint64]context.CancelCauseFunc
+	classes       map[Class]int
+	waiting       map[*waitTicket]Class
+	next          uint64
+	heavy         Class
+	blockedAt     time.Time
+	lastTune      time.Time
+	tuneSample    Sample
+	waitOrder     uint64
+	lastDeferred  time.Time
+	changed       chan struct{}
+	reclaimMemory func()
+	reclaiming    bool
+	reclaimed     bool
+	lastReclaim   time.Time
+	// reclaimCleared reports whether the last attempt brought usage below the
+	// resume threshold.
+	reclaimCleared bool
+	// held is what each key's last execution reported holding, and reserved is
+	// the sum claimed by keyed work now running. See RunKeyedBefore.
+	held     map[string]int64
+	reserved int64
 }
 
 func New(read func() (Sample, error)) *Controller {
 	return &Controller{read: read, now: time.Now, active: map[uint64]context.CancelCauseFunc{},
-		classes: map[Class]int{}, waiting: map[Class]pending{},
-		changed: make(chan struct{}), maxWait: 5 * time.Second,
-		status: Status{State: "unknown", Reason: "resource telemetry has not been read"}}
+		classes: map[Class]int{}, waiting: map[*waitTicket]Class{}, held: map[string]int64{},
+		changed:       make(chan struct{}),
+		reclaimMemory: debug.FreeOSMemory,
+		status:        Status{State: "unknown", Reason: "resource telemetry has not been read"}}
 }
 
 func isHeavy(class Class) bool { return class == Graph || class == Correlate || class == Bulk }
@@ -64,6 +71,7 @@ func isHeavy(class Class) bool { return class == Graph || class == Correlate || 
 // observe cancellation. CheckHeadroom protects replacement allocation separately.
 func (c *Controller) Monitor(ctx context.Context) {
 	c.Refresh()
+	c.reclaimIdle(ctx)
 	previous := ""
 	ticker := time.NewTicker(sampleInterval)
 	defer ticker.Stop()
@@ -73,6 +81,7 @@ func (c *Controller) Monitor(ctx context.Context) {
 			return
 		case <-ticker.C:
 			c.Refresh()
+			c.reclaimIdle(ctx)
 			s := c.Status()
 			key := s.State + ":" + s.Reason
 			if key != previous {
@@ -111,6 +120,7 @@ func (c *Controller) Refresh() {
 			c.setLimited("throttled", "memory pressure; increase worker memory for more headroom", now)
 		} else if sample.MemoryUsed <= sample.MemoryLimit*resumePercent/100 {
 			c.paused = false
+			c.reclaimed = false
 		}
 		if sample.MemoryUsed >= sample.MemoryLimit*cancelPercent/100 {
 			for _, cancel := range c.active {
@@ -171,6 +181,9 @@ func (c *Controller) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.status
+	if c.reclaiming {
+		s.State, s.Reason = "throttled", "reclaiming unused Go memory before resuming work"
+	}
 	if s.ObservedAt.IsZero() || c.now().Sub(s.ObservedAt) > 2*time.Second {
 		s.State, s.Reason = "unknown", "worker resource telemetry is stale"
 	}
@@ -184,31 +197,26 @@ func (c *Controller) tryAcquire(ctx context.Context, class Class, ticket *waitTi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
-	deferWork := func(reason string, shortWait bool) (context.Context, func(), error) {
+	deferWork := func(reason string, waitForSlot bool) (context.Context, func(), error) {
 		c.status.Deferred++
 		c.lastDeferred = now
 		if c.status.RequiredFreeBytes == 0 && !c.paused {
 			c.setLimited("throttled", reason, now)
 		}
-		return nil, nil, &deferral{reason: reason, shortWait: shortWait}
+		return nil, nil, &deferral{reason: reason, waitForSlot: waitForSlot}
 	}
 	// An indivisible blocked graph must not keep the drain preference: sync and
 	// correlation can still make progress between bounded graph retry probes.
 	if c.status.RequiredFreeBytes > 0 && class == Graph && now.Sub(c.blockedAt) < time.Minute {
-		delete(c.waiting, Graph)
 		return deferWork("previous graph allocation could not fit; waiting before retry", false)
 	}
-	if isHeavy(class) {
-		wait := c.waiting[class]
-		if wait.order == 0 {
-			c.waitOrder++
-			wait.order = c.waitOrder
-		}
-		if ticket.order != wait.order {
-			wait.live++
-			ticket.order = wait.order
-		}
-		c.waiting[class] = wait
+	if _, exists := c.waiting[ticket]; !exists {
+		c.waitOrder++
+		ticket.order = c.waitOrder
+		c.waiting[ticket] = class
+	}
+	if c.reclaiming {
+		return deferWork("memory reclamation is still running", false)
 	}
 	if c.paused || c.status.ObservedAt.IsZero() || now.Sub(c.status.ObservedAt) > 2*time.Second {
 		return deferWork("resource pressure or unknown telemetry", false)
@@ -220,16 +228,19 @@ func (c *Controller) tryAcquire(ctx context.Context, class Class, ticket *waitTi
 		if len(c.active) != 0 {
 			return deferWork("draining active work before heavy phase", true)
 		}
-		for other, wait := range c.waiting {
-			if other != class && wait.order < c.waiting[class].order {
-				return deferWork("an earlier heavy phase is waiting", true)
+		for other := range c.waiting {
+			if other.order < ticket.order {
+				return deferWork("earlier work is waiting before heavy phase", true)
 			}
 		}
 		c.heavy = class
-		delete(c.waiting, class)
 	} else {
-		if len(c.waiting) > 0 {
-			return deferWork("draining for a queued heavy phase", true)
+		// Only the finite light cohort already waiting before a heavy ticket
+		// may enter. Later light arrivals cannot keep that heavy job draining.
+		for other, otherClass := range c.waiting {
+			if isHeavy(otherClass) && other.order < ticket.order {
+				return deferWork("draining for an earlier heavy phase", true)
+			}
 		}
 		limit := c.status.EnrichConcurrency
 		if class == Sync {
@@ -238,12 +249,38 @@ func (c *Controller) tryAcquire(ctx context.Context, class Class, ticket *waitTi
 		if c.classes[class] >= limit {
 			return deferWork("adaptive concurrency limit", true)
 		}
+		if ticket.key != "" {
+			claim := c.held[ticket.key]
+			// Light waiters are otherwise unordered. Without this, keyed work
+			// too large to share the reserve is admitted only at an instant when
+			// nothing holds a claim, and smaller keyed work arriving later keeps
+			// that instant from coming. Work that claims nothing is not held
+			// back: it does not occupy the reserve.
+			if claim > 0 {
+				for other := range c.waiting {
+					if other.reserveRefused && other.order < ticket.order {
+						return deferWork("an earlier large sync is waiting for running syncs to release their results", true)
+					}
+				}
+			}
+			if !c.reserveLocked(claim) {
+				ticket.reserveRefused = true
+				return deferWork("large syncs are running; waiting for their results to be released", true)
+			}
+		}
 	}
+	delete(c.waiting, ticket)
 	c.next++
 	id := c.next
 	workCtx, cancel := context.WithCancelCause(ctx)
 	c.active[id] = cancel
 	c.classes[class]++
+	var claim *reservation
+	if ticket.key != "" && !isHeavy(class) {
+		claim = &reservation{c: c, id: id, key: ticket.key, bytes: c.held[ticket.key]}
+		c.reserved += claim.bytes
+		workCtx = context.WithValue(workCtx, reservationKey{}, claim)
+	}
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
@@ -251,6 +288,9 @@ func (c *Controller) tryAcquire(ctx context.Context, class Class, ticket *waitTi
 			defer c.mu.Unlock()
 			delete(c.active, id)
 			c.classes[class]--
+			if claim != nil {
+				c.reserved -= claim.bytes
+			}
 			if isHeavy(class) {
 				c.heavy = ""
 			}
@@ -262,11 +302,33 @@ func (c *Controller) tryAcquire(ctx context.Context, class Class, ticket *waitTi
 }
 
 func (c *Controller) Run(ctx context.Context, class Class, work func(context.Context) error) error {
-	workCtx, release, err := c.awaitAdmission(ctx, class)
+	return c.RunBefore(ctx, class, time.Time{}, work)
+}
+
+// RunBefore bounds admission separately from execution. A lease acquired at
+// or after latestStart is returned without entering the callback.
+func (c *Controller) RunBefore(ctx context.Context, class Class, latestStart time.Time, work func(context.Context) error) error {
+	return c.runBefore(ctx, class, latestStart, "", work)
+}
+
+func (c *Controller) runBefore(ctx context.Context, class Class, latestStart time.Time, key string, work func(context.Context) error) error {
+	waitCtx := ctx
+	if !latestStart.IsZero() {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithDeadline(ctx, latestStart)
+		defer cancel()
+	}
+	workCtx, release, err := c.awaitAdmission(waitCtx, ctx, class, key)
 	if err != nil {
 		return err
 	}
 	defer release()
+	if err := waitCtx.Err(); err != nil {
+		return admissionError(err)
+	}
+	if !latestStart.IsZero() && !time.Now().Before(latestStart) {
+		return admissionError(context.DeadlineExceeded)
+	}
 	err = work(workCtx)
 	if errors.Is(context.Cause(workCtx), ErrDeferred) {
 		return context.Cause(workCtx)

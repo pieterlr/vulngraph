@@ -114,10 +114,12 @@ func TestListKeysQuerySplitsFiltersAcrossWhereAndHaving(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	groupByIdx := strings.Index(q, " GROUP BY "+findingKeysGroupBy)
-	require.Greater(t, groupByIdx, -1, "GROUP BY must be the full findingKeysGroupBy suffix")
+	groupByIdx := strings.Index(q, " GROUP BY f.id")
+	require.Greater(t, groupByIdx, -1, "findings must collapse by global ID before the enrichment join")
 	where := q[:groupByIdx]
 	having := q[groupByIdx:]
+	require.Less(t, groupByIdx, strings.Index(q, "JOIN ("))
+	require.NotContains(t, q, "GROUP BY f.id, fe.", "enrichment fields must not expand per-finding aggregation keys")
 
 	for _, c := range []string{"f.source = ?", "f.resource_id = ?", "f.check_id = ?"} {
 		require.Containsf(t, where, c, "%q is baked into the deterministic id, so it must prune pre-aggregation", c)
@@ -130,12 +132,11 @@ func TestListKeysQuerySplitsFiltersAcrossWhereAndHaving(t *testing.T) {
 
 	// ResourceID and CheckID are also fe's own scope (resource_id/check_id,
 	// never source, per selectFindingKeysArgMax's
-	// comment) — fe's bare scope args bind FIRST (textually first, inside
-	// the fe subquery), then the outer f.-qualified WHERE args, then HAVING,
+	// comment) — base WHERE binds first, then fe scope and latest-state filters,
 	// then the limit.
 	require.Equal(t, []any{
+		"aws", "arn:x", "aws-1", // base WHERE: source, resource_id, check_id
 		"arn:x", "aws-1", // fe scope: resource_id, check_id
-		"aws", "arn:x", "aws-1", // outer WHERE: source, resource_id, check_id
 		string(SeverityHigh), uint8(1), // HAVING: severity, score
 		DefaultLimit,
 	}, args)
@@ -222,5 +223,193 @@ func TestListKeysQueryJoinsOnlyWhenNeeded(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.join, strings.Contains(q, "finding_enrichment"), "query: %s", q)
 		})
+	}
+}
+
+func TestListMergeJoinIsLimitedToUnfilteredScorePages(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	cases := map[string]struct {
+		value any
+		merge bool
+	}{
+		"Source": {"source", false}, "Severity": {SeverityHigh, false},
+		"ResourceID": {"resource", false}, "CheckID": {"check", false},
+		"MinScore": {uint8(1), false}, "SortByScore": {false, false},
+		"SafeOnly": {true, false}, "MustFixOnly": {true, false}, "Unenriched": {true, false},
+		"Owner": {"team", false}, "Environment": {"prod", false}, "StaleFirst": {true, false},
+		"EnrichedBefore": {now, false}, "OldestFirst": {true, false}, "IncludeResolved": {true, false},
+		"DetectedAfter": {now, false}, "DetectedBefore": {now, false},
+		"Limit": {25, true}, "Cursor": {EncodeCursor(Finding{ID: "id", Score: 40}, true), true},
+		"CVEIn": {[]string{"CVE-2024-0001"}, false},
+	}
+	require.Len(t, cases, reflect.TypeFor[Filter]().NumField(), "classify new filters before extending the merge policy")
+	require.True(t, unfilteredScorePage(Filter{SortByScore: true}))
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := Filter{SortByScore: true}
+			reflect.ValueOf(&f).Elem().FieldByName(name).Set(reflect.ValueOf(tc.value))
+			require.Equal(t, tc.merge, unfilteredScorePage(f))
+		})
+	}
+}
+
+// The web UI's list sends no ?limit=, so the shortcut must plan for the
+// effective page size rather than decline a zero limit. Its landing views are
+// filtered ("Must fix" sends must_fix, "Start here" safe + min_score), so the
+// enrichment-side filters must plan too.
+func TestRankedPagePlan(t *testing.T) {
+	cursor := EncodeCursor(Finding{ID: "id", Score: 40}, true)
+	open := func(limit, candidates int) rankedPlan {
+		return rankedPlan{limit: limit, candidates: candidates, match: rankedPositiveScore}
+	}
+	filtered := func(match string, args ...any) rankedPlan {
+		return rankedPlan{limit: DefaultLimit, candidates: 2 * DefaultLimit, match: match, args: args, exhaustible: true}
+	}
+	cases := map[string]struct {
+		f    Filter
+		plan rankedPlan
+		ok   bool
+	}{
+		"no limit uses the default page":  {Filter{SortByScore: true}, open(DefaultLimit, 2*DefaultLimit), true},
+		"small limit keeps the base size": {Filter{SortByScore: true, Limit: 25}, open(25, rankedPageCandidates), true},
+		"later page without a limit":      {Filter{SortByScore: true, Cursor: cursor}, open(DefaultLimit, 2*DefaultLimit), true},
+		"mid limit doubles its sample":    {Filter{SortByScore: true, Limit: 129}, open(129, 258), true},
+		"limit above the cap is clamped":  {Filter{SortByScore: true, Limit: DefaultLimit + 1}, open(DefaultLimit, 2*DefaultLimit), true},
+		"must fix landing view":           {Filter{SortByScore: true, MustFixOnly: true}, filtered("must_fix_class = 'must_fix'"), true},
+		"start here landing view": {Filter{SortByScore: true, SafeOnly: true, MinScore: 40},
+			filtered("score >= ? AND safety_class = 'safe'", uint8(40)), true},
+		"score band":  {Filter{SortByScore: true, MinScore: 60}, filtered("score >= ?", uint8(60)), true},
+		"owner team":  {Filter{SortByScore: true, Owner: "payments"}, filtered("owner_team = ?", "payments"), true},
+		"unowned":     {Filter{SortByScore: true, Owner: OwnerUnowned}, filtered("owner_source = 'none'"), true},
+		"environment": {Filter{SortByScore: true, Environment: "prod"}, filtered("environment = ?", "prod"), true},
+		"every enrichment filter": {Filter{SortByScore: true, MinScore: 1, SafeOnly: true, MustFixOnly: true, Owner: "payments", Environment: "prod"},
+			filtered("score >= ? AND safety_class = 'safe' AND must_fix_class = 'must_fix' AND owner_team = ? AND environment = ?",
+				uint8(1), "payments", "prod"), true},
+		"filtered small page": {Filter{SortByScore: true, MustFixOnly: true, Limit: 25, Cursor: cursor},
+			rankedPlan{limit: 25, candidates: rankedPageCandidates, match: "must_fix_class = 'must_fix'", exhaustible: true}, true},
+		"newest-first declines":          {Filter{Limit: 25}, rankedPlan{}, false},
+		"must fix newest-first declines": {Filter{MustFixOnly: true}, rankedPlan{}, false},
+		"must fix by source declines":    {Filter{SortByScore: true, MustFixOnly: true, Source: "aws"}, rankedPlan{}, false},
+		"must fix by severity declines":  {Filter{SortByScore: true, MustFixOnly: true, Severity: SeverityHigh}, rankedPlan{}, false},
+		"must fix with resolved":         {Filter{SortByScore: true, MustFixOnly: true, IncludeResolved: true}, rankedPlan{}, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			plan, ok := rankedPagePlan(tc.f)
+			require.Equal(t, tc.ok, ok)
+			require.Equal(t, tc.plan, plan)
+			if ok {
+				require.GreaterOrEqual(t, plan.candidates, plan.limit, "a sample smaller than the page can never fill it")
+				// The full query must select the same page size.
+				_, args, err := listKeysQuery(tc.f)
+				require.NoError(t, err)
+				require.Equal(t, plan.limit, args[len(args)-1])
+			}
+		})
+	}
+}
+
+// The shortcut may only take filters it can evaluate on the enrichment row
+// that carries the score. A filter on the findings table, or a different
+// order, must keep declining; a new Filter field must be classified here.
+func TestRankedPagePlanClassifiesEveryFilter(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	cases := map[string]struct {
+		value  any
+		ranked bool
+	}{
+		"Source": {"source", false}, "Severity": {SeverityHigh, false},
+		"ResourceID": {"resource", false}, "CheckID": {"check", false},
+		"MinScore": {uint8(1), true}, "SortByScore": {false, false},
+		"SafeOnly": {true, true}, "MustFixOnly": {true, true}, "Unenriched": {true, false},
+		"Owner": {"team", true}, "Environment": {"prod", true}, "StaleFirst": {true, false},
+		"EnrichedBefore": {now, false}, "OldestFirst": {true, false}, "IncludeResolved": {true, false},
+		"DetectedAfter": {now, false}, "DetectedBefore": {now, false},
+		"Limit": {25, true}, "Cursor": {EncodeCursor(Finding{ID: "id", Score: 40}, true), true},
+		"CVEIn": {[]string{"CVE-2024-0001"}, false},
+	}
+	require.Len(t, cases, reflect.TypeFor[Filter]().NumField(), "classify new filters before the shortcut serves them")
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := Filter{SortByScore: true}
+			reflect.ValueOf(&f).Elem().FieldByName(name).Set(reflect.ValueOf(tc.value))
+			_, ok := rankedPagePlan(f)
+			require.Equal(t, tc.ranked, ok)
+		})
+	}
+}
+
+// The scan's row predicate and the full query's latest-row predicate must be
+// the same test of the same column, or the two readers select different pages.
+func TestRankedMatchMirrorsFullQuery(t *testing.T) {
+	cases := map[string]struct {
+		f    Filter
+		full string // the full query's predicate over the latest row
+	}{
+		"score >= ?":                  {Filter{MinScore: 40}, "score >= ?"},
+		"safety_class = 'safe'":       {Filter{SafeOnly: true}, "safety_class = 'safe'"},
+		"must_fix_class = 'must_fix'": {Filter{MustFixOnly: true}, "must_fix_class = 'must_fix'"},
+		"owner_team = ?":              {Filter{Owner: "payments"}, "argMax(owner_team, enriched_at) = ?"},
+		"owner_source = 'none'":       {Filter{Owner: OwnerUnowned}, "argMax(owner_source, enriched_at) = 'none'"},
+		"environment = ?":             {Filter{Environment: "prod"}, "argMax(environment, enriched_at) = ?"},
+	}
+	for match, tc := range cases {
+		t.Run(match, func(t *testing.T) {
+			tc.f.SortByScore = true
+			got, args := rankedMatch(tc.f)
+			require.Equal(t, match, got)
+			require.Len(t, args, strings.Count(match, "?"))
+			q, fullArgs, err := listKeysQuery(tc.f)
+			require.NoError(t, err)
+			require.Contains(t, q, tc.full)
+			for _, arg := range args {
+				require.Contains(t, fullArgs, arg)
+			}
+		})
+	}
+	match, args := rankedMatch(Filter{SortByScore: true, Limit: 25})
+	require.Empty(t, match)
+	require.Empty(t, args)
+}
+
+func TestRankedPageResult(t *testing.T) {
+	unfiltered := rankedPlan{limit: 2, candidates: 128, match: rankedPositiveScore}
+	filtered := rankedPlan{limit: 2, candidates: 128, match: "must_fix_class = 'must_fix'", exhaustible: true}
+	cases := map[string]struct {
+		plan               rankedPlan
+		sampled, ambiguous int
+		ids                []string
+		want               []string
+		complete           bool
+	}{
+		"full page":                            {unfiltered, 128, 0, []string{"c", "b"}, []string{"c", "b"}, true},
+		"surplus candidates are cut":           {unfiltered, 128, 0, []string{"c", "b", "a"}, []string{"c", "b"}, true},
+		"filtered full page":                   {filtered, 128, 0, []string{"c", "b", "a"}, []string{"c", "b"}, true},
+		"filtered full page, exhausted scan":   {filtered, 3, 0, []string{"c", "b"}, []string{"c", "b"}, true},
+		"unfiltered short page hides the tail": {unfiltered, 1, 0, []string{"c"}, nil, false},
+		"unfiltered empty sample":              {unfiltered, 0, 0, nil, nil, false},
+		"filtered short page, exhausted scan":  {filtered, 127, 0, []string{"c"}, []string{"c"}, true},
+		"filtered empty, exhausted scan":       {filtered, 5, 0, nil, nil, true},
+		"filtered nothing stored":              {filtered, 0, 0, nil, nil, true},
+		"filtered short page, full scan":       {filtered, 128, 0, []string{"c"}, nil, false},
+		"filtered empty, full scan":            {filtered, 128, 0, nil, nil, false},
+		"ambiguous full page":                  {unfiltered, 128, 1, []string{"c", "b"}, nil, false},
+		"ambiguous exhausted scan":             {filtered, 3, 1, []string{"c"}, nil, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, complete := rankedPageResult(tc.plan, tc.sampled, tc.ambiguous, tc.ids)
+			require.Equal(t, tc.complete, complete)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestEffectiveLimit(t *testing.T) {
+	for requested, want := range map[int]int{
+		0: DefaultLimit, -1: DefaultLimit, 1: 1, 25: 25,
+		DefaultLimit: DefaultLimit, DefaultLimit + 1: DefaultLimit,
+	} {
+		require.Equal(t, want, effectiveLimit(requested), "requested %d", requested)
 	}
 }

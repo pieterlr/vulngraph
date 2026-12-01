@@ -7,7 +7,6 @@ import (
 
 	"github.com/vulngraph/vulngraph/internal/app/asset"
 	"github.com/vulngraph/vulngraph/internal/app/ciem"
-	"github.com/vulngraph/vulngraph/internal/awspolicy"
 )
 
 // irsaSubjectPrefix is the fixed prefix of an EKS IRSA trust subject. The full
@@ -24,11 +23,11 @@ const saIDInfix = "/namespace/"
 // through EKS IAM Roles for Service Accounts, closing the K8s→AWS half of the
 // federated-identity graph. It is the mirror of GCPWorkloadIdentity (GKE
 // Workload Identity, driven from the SA's annotation); IRSA has no annotation on
-// the AWS side of the trust, so this rule is driven from the ROLE:
-// iam_role.metadata.federated_provider holds the OIDC provider ARN
-// (collect/aws/iam.go trustFederation), matched against eks_cluster.metadata
-// .oidc_provider_arn for the cluster that issues it, and the trust policy's
-// sub condition holds "system:serviceaccount:<namespace>:<serviceaccount>".
+// the AWS side of the trust, so this rule is driven from the ROLE: each
+// Federated principal of its trust statements is an OIDC provider ARN, matched
+// against eks_cluster.metadata.oidc_provider_arn for the cluster that issues
+// it, and that statement's sub condition holds
+// "system:serviceaccount:<namespace>:<serviceaccount>".
 //
 // # Why this emits nothing for a cluster whose ServiceAccounts are not collected
 //
@@ -76,39 +75,26 @@ func (IRSATrust) Edges(g Graph) iter.Seq[asset.Edge] {
 		clusterByProvider := eksClusterNamesByProvider(g.EKSClusters())
 
 		for _, role := range g.IAMRoles() {
-			provider := role.Metadata["federated_provider"]
-			if provider == "" {
-				continue
-			}
-			cluster, isEKS := clusterByProvider[provider]
-			if !isEKS {
+			// federated_provider is only a hint that the role federates at all:
+			// it holds the FIRST recognised provider, and a role trusted by two
+			// clusters (blue/green), or by GitHub Actions and a cluster, names
+			// the others only in its trust statements.
+			if role.Metadata["federated_provider"] == "" {
 				continue
 			}
 			linked := map[string]bool{}
-			for _, grant := range irsaGrants(role, provider) {
-				for _, sub := range grant.subjects {
-					var matched []asset.Asset
-					if strings.ContainsAny(sub, "*?") {
-						// A StringLike wildcard ("prod:*", "*") trusts every SA it matches
-						// in the issuing cluster — each of them really can assume the role.
-						matched = serviceAccountsMatching(g.K8sServiceAccounts(), cluster, sub)
-					} else {
-						ns, name, ok := strings.Cut(sub, ":")
-						if !ok || ns == "" || name == "" {
-							continue
-						}
-						if sa, ok := resolveServiceAccount(saBySuffix, cluster, ns, name); ok {
-							matched = append(matched, sa)
-						}
+			for _, grant := range irsaGrants(role) {
+				cluster, isEKS := clusterByProvider[grant.provider]
+				if !isEKS {
+					continue
+				}
+				for _, m := range grant.serviceAccounts(g.K8sServiceAccounts(), saBySuffix, cluster) {
+					if linked[m.sa.ID] {
+						continue
 					}
-					for _, sa := range matched {
-						if linked[sa.ID] || grant.excludes(sa) {
-							continue
-						}
-						linked[sa.ID] = true
-						if !yield(irsaEdge(sa, role, sub)) {
-							return
-						}
+					linked[m.sa.ID] = true
+					if !yield(irsaEdge(m.sa, role, m.subject)) {
+						return
 					}
 				}
 			}
@@ -116,7 +102,8 @@ func (IRSATrust) Edges(g Graph) iter.Seq[asset.Edge] {
 	}
 }
 
-// irsaEdge builds the SA → role federated_access edge for one trust subject.
+// irsaEdge builds the SA → role federated_access edge for one trust subject,
+// the full "system:serviceaccount:…" value or pattern that admitted the SA.
 func irsaEdge(sa, role asset.Asset, sub string) asset.Edge {
 	return asset.Edge{
 		SrcID: sa.ID, SrcType: "k8s_service_account",
@@ -126,14 +113,15 @@ func irsaEdge(sa, role asset.Asset, sub string) asset.Edge {
 			"origin":     edgeOrigin,
 			"rule":       "irsa_trust",
 			"trust_type": "eks_irsa",
-			"subject":    irsaSubjectPrefix + sub,
+			"subject":    sub,
 			"provenance": "trust_policy",
 		},
 	}
 }
 
 // serviceAccountsMatching returns the collected ServiceAccounts of the issuing
-// cluster whose "<namespace>:<name>" matches a wildcard trust subject. The
+// cluster whose "system:serviceaccount:<namespace>:<name>" matches a StringLike
+// trust subject. The
 // cluster is identified as in resolveServiceAccount: SAs whose ID prefix is
 // the EKS cluster name win; failing that, the matches are used only if they
 // all come from ONE collected cluster, since the same namespace/name in two
@@ -142,7 +130,7 @@ func serviceAccountsMatching(sas []asset.Asset, cluster, pattern string) []asset
 	byCluster := map[string][]asset.Asset{}
 	for _, sa := range sas {
 		subject, ok := serviceAccountSubject(sa)
-		if !ok || !ciem.WildcardMatch(pattern, subject) {
+		if !ok || !ciem.WildcardMatch(pattern, irsaSubjectPrefix+subject) {
 			continue
 		}
 		prefix := sa.ID[:strings.Index(sa.ID, saIDInfix)]
@@ -215,89 +203,112 @@ func resolveServiceAccount(saBySuffix map[string][]asset.Asset, cluster, ns, nam
 	return asset.Asset{}, false
 }
 
-// irsaGrant is what one trust statement lets assume the role, as
-// "<namespace>:<serviceaccount>" patterns: the subjects its matching sub
-// conditions admit, less those its negated sub conditions keep out.
+// irsaGrant is what one trust statement lets assume the role: the sub
+// conditions a ServiceAccount's token must all satisfy, and the negated ones it
+// must not match. Values are full "system:serviceaccount:<namespace>:<name>"
+// subs or patterns.
+//
+// With no required condition the statement admits every service account in
+// the issuing cluster: the cluster's issuer signs a token for each of them, and
+// an aud check alone does not narrow that. Its negated sub conditions still
+// keep their service accounts out.
 type irsaGrant struct {
-	subjects []string
-	excluded []irsaExclusion
+	provider string // the Federated principal the statement trusts
+	required []subCondition
+	excluded []subCondition
 }
 
-// irsaExclusion is one negated sub value; like is true for StringNotLike,
-// whose value is a wildcard pattern rather than a literal.
-type irsaExclusion struct {
-	pattern string
-	like    bool
+// irsaMatch is a ServiceAccount a grant admits and the sub value or pattern
+// that admitted it.
+type irsaMatch struct {
+	sa      asset.Asset
+	subject string
 }
 
-// excludes reports whether a negated sub condition of the grant keeps sa out.
-func (g irsaGrant) excludes(sa asset.Asset) bool {
-	subject, ok := serviceAccountSubject(sa)
-	if !ok {
-		return false
-	}
-	for _, x := range g.excluded {
-		if x.pattern == subject || (x.like && ciem.WildcardMatch(x.pattern, subject)) {
-			return true
+// admits reports whether the grant lets a full "system:serviceaccount:…" sub
+// in. Exact: a ServiceAccount has one sub, so IAM's AND across the statement's
+// conditions is evaluated directly.
+func (g irsaGrant) admits(sub string) bool {
+	for _, c := range g.required {
+		if !c.matches(sub) {
+			return false
 		}
 	}
-	return false
+	for _, c := range g.excluded {
+		if c.matches(sub) {
+			return false
+		}
+	}
+	return true
 }
 
-// irsaGrants returns one irsaGrant per trust statement granted to the given
-// OIDC provider. The provider match is per-STATEMENT: a role may federate
-// several providers, and attributing one statement's subjects to another
-// statement's provider would invent a trust that does not exist.
-//
-// A statement with no matching sub condition admits every service account in
-// the issuing cluster (subject "*"): the cluster's issuer signs a token for
-// each of them, and an aud check alone does not narrow that. Its negated sub
-// conditions still keep their service accounts out. An operator is read as
-// on a key the token always carries, so StringLikeIfExists is StringLike.
-func irsaGrants(role asset.Asset, provider string) []irsaGrant {
+// serviceAccounts returns the collected ServiceAccounts of the issuing cluster
+// the grant admits. Candidates come from one required condition (a literal one
+// when there is one, since it names its ServiceAccounts outright) and each is
+// then held to the whole grant.
+func (g irsaGrant) serviceAccounts(sas []asset.Asset, saBySuffix map[string][]asset.Asset, cluster string) []irsaMatch {
+	driver := subCondition{values: []string{irsaSubjectPrefix + "*"}, like: true}
+	if len(g.required) > 0 {
+		driver = g.required[0]
+		for _, c := range g.required {
+			if !c.like {
+				driver = c
+				break
+			}
+		}
+	}
+	var out []irsaMatch
+	for _, value := range driver.values {
+		var candidates []asset.Asset
+		if driver.like && strings.ContainsAny(value, "*?") {
+			// A StringLike wildcard ("…:prod:*") trusts every SA it matches in
+			// the issuing cluster — each of them really can assume the role.
+			candidates = serviceAccountsMatching(sas, cluster, value)
+		} else if rest, ok := strings.CutPrefix(value, irsaSubjectPrefix); ok {
+			ns, name, ok := strings.Cut(rest, ":")
+			if !ok || ns == "" || name == "" {
+				continue
+			}
+			if sa, ok := resolveServiceAccount(saBySuffix, cluster, ns, name); ok {
+				candidates = append(candidates, sa)
+			}
+		}
+		for _, sa := range candidates {
+			if subject, ok := serviceAccountSubject(sa); ok && g.admits(irsaSubjectPrefix+subject) {
+				out = append(out, irsaMatch{sa: sa, subject: value})
+			}
+		}
+	}
+	return out
+}
+
+// irsaGrants returns one irsaGrant per Allow statement and federated provider
+// of the role's trust policy. A grant's conditions belong to its own
+// statement: attributing one statement's subjects to another statement's
+// provider would invent a trust that does not exist.
+func irsaGrants(role asset.Asset) []irsaGrant {
 	var out []irsaGrant
-	for _, pol := range decodePolicies(role.Metadata["policies"]) {
+	for _, pol := range trustPolicies(role) {
 		if pol.Type != "trust" && pol.Type != "" {
 			continue
 		}
 		for _, stmt := range trustStatements(pol.Document) {
-			if !strings.EqualFold(stmt.Effect, "Allow") || !grantsProvider(stmt, provider) {
+			if !strings.EqualFold(stmt.Effect, "Allow") {
 				continue
 			}
-			out = append(out, statementIRSAGrant(stmt))
+			for _, provider := range federatedPrincipals(stmt.Principal) {
+				grant := statementIRSAGrant(stmt)
+				grant.provider = provider
+				out = append(out, grant)
+			}
 		}
 	}
 	return out
 }
 
 func statementIRSAGrant(stmt trustStatement) irsaGrant {
-	var g irsaGrant
-	for op, condMap := range stmt.Condition {
-		matching, negated := awspolicy.PresentKeyOperator(op)
-		if !matching && !negated {
-			continue
-		}
-		like := strings.Contains(strings.ToLower(op), "like")
-		for key, val := range condMap {
-			if !strings.HasSuffix(strings.ToLower(key), ":sub") {
-				continue
-			}
-			for _, sub := range conditionStrings(val) {
-				rest, ok := strings.CutPrefix(sub, irsaSubjectPrefix)
-				switch {
-				case !ok:
-				case matching && !slices.Contains(g.subjects, rest):
-					g.subjects = append(g.subjects, rest)
-				case negated:
-					g.excluded = append(g.excluded, irsaExclusion{pattern: rest, like: like})
-				}
-			}
-		}
-	}
-	if len(g.subjects) == 0 {
-		g.subjects = []string{"*"}
-	}
-	return g
+	required, excluded := subConditions(stmt, func(string) bool { return true })
+	return irsaGrant{required: required, excluded: excluded}
 }
 
 // serviceAccountSubject returns a collected ServiceAccount's
@@ -311,11 +322,71 @@ func serviceAccountSubject(sa asset.Asset) (string, bool) {
 	return ns + ":" + name, ok
 }
 
-// grantsProvider reports whether a trust statement federates the given OIDC
-// provider ARN.
-func grantsProvider(stmt trustStatement, provider string) bool {
+// irsaVerdict is what a role's trust policy says about one ServiceAccount
+// that claims the role by annotation.
+type irsaVerdict int
+
+const (
+	// irsaUnverified: the claim could not be checked. The role's trust document
+	// was not read, or it names the ServiceAccount but the issuing cluster could
+	// not be tied to the one the ServiceAccount was collected from.
+	irsaUnverified irsaVerdict = iota
+	// irsaTrusted: IRSATrust links this ServiceAccount to the role.
+	irsaTrusted
+	// irsaNotTrusted: the trust document was read and no web-identity statement
+	// admits the ServiceAccount's subject — AWS would refuse the assumption.
+	irsaNotTrusted
+)
+
+// irsaVerifier answers, for an annotation claiming "this ServiceAccount runs as
+// that role", whether the role's trust policy agrees. It holds the links
+// IRSATrust derives so the verdict and the federated_access edge cannot
+// disagree.
+type irsaVerifier struct {
+	linked map[string]bool // "<service account id>|<role id>"
+}
+
+func newIRSAVerifier(g Graph) irsaVerifier {
+	v := irsaVerifier{linked: map[string]bool{}}
+	for e := range (IRSATrust{}).Edges(g) {
+		v.linked[e.SrcID+"|"+e.DstID] = true
+	}
+	return v
+}
+
+func (v irsaVerifier) verdict(saID string, role asset.Asset) irsaVerdict {
+	if v.linked[saID+"|"+role.ID] {
+		return irsaTrusted
+	}
+	subject, ok := serviceAccountSubject(asset.Asset{ID: saID})
+	if !ok {
+		return irsaUnverified
+	}
+	read := false
+	for _, pol := range trustPolicies(role) {
+		if pol.Type != "trust" && pol.Type != "" {
+			continue
+		}
+		for _, stmt := range trustStatements(pol.Document) {
+			read = true
+			if strings.EqualFold(stmt.Effect, "Allow") && federatesKubernetes(stmt) && statementIRSAGrant(stmt).admits(irsaSubjectPrefix+subject) {
+				return irsaUnverified
+			}
+		}
+	}
+	if !read {
+		return irsaUnverified
+	}
+	return irsaNotTrusted
+}
+
+// federatesKubernetes reports whether a trust statement federates an OIDC
+// provider that could be a cluster's ServiceAccount issuer: any OIDC provider
+// other than GitHub Actions, since a self-managed cluster's issuer has no
+// recognisable shape.
+func federatesKubernetes(stmt trustStatement) bool {
 	for _, f := range federatedPrincipals(stmt.Principal) {
-		if f == provider {
+		if ciem.FederationKind(f) == "oidc" && !strings.Contains(strings.ToLower(f), "actions.githubusercontent.com") {
 			return true
 		}
 	}

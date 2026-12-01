@@ -2,6 +2,7 @@ package correlate
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -49,6 +50,14 @@ func irsaRole(arn, provider string, subs ...string) asset.Asset {
 		"federated_provider": provider,
 		"policies":           irsaTrustPolicy(provider, subs...),
 	}}
+}
+
+// irsaRoleLike is irsaRole with its subs under StringLike, the only operator
+// under which a "*" in a sub is a wildcard.
+func irsaRoleLike(arn, provider string, subs ...string) asset.Asset {
+	role := irsaRole(arn, provider, subs...)
+	role.Metadata["policies"] = strings.Replace(role.Metadata["policies"], "StringEquals", "StringLike", 1)
+	return role
 }
 
 func eksCluster(name string) asset.Asset {
@@ -141,7 +150,7 @@ func TestIRSATrust(t *testing.T) {
 			k8sSA("prod", "payments", "worker"),
 			k8sSA("prod", "billing", "api"),
 			k8sSA("staging", "payments", "api"),
-			irsaRole("arn:aws:iam::1:role/r", testOIDCProvider, "system:serviceaccount:payments:*"),
+			irsaRoleLike("arn:aws:iam::1:role/r", testOIDCProvider, "system:serviceaccount:payments:*"),
 		})
 		var srcs []string
 		for _, e := range (IRSATrust{}).Correlate(g) {
@@ -159,7 +168,7 @@ func TestIRSATrust(t *testing.T) {
 			eksCluster("prod"),
 			k8sSA("blue", "payments", "api"),
 			k8sSA("green", "payments", "api"),
-			irsaRole("arn:aws:iam::1:role/r", testOIDCProvider, "system:serviceaccount:payments:*"),
+			irsaRoleLike("arn:aws:iam::1:role/r", testOIDCProvider, "system:serviceaccount:payments:*"),
 		})
 		require.Empty(t, IRSATrust{}.Correlate(g))
 	})
@@ -168,7 +177,7 @@ func TestIRSATrust(t *testing.T) {
 		g := NewGraph([]asset.Asset{
 			eksCluster("prod"),
 			k8sSA("blue", "payments", "api"),
-			irsaRole("arn:aws:iam::1:role/r", testOIDCProvider, "system:serviceaccount:*"),
+			irsaRoleLike("arn:aws:iam::1:role/r", testOIDCProvider, "system:serviceaccount:*"),
 		})
 		edges := IRSATrust{}.Correlate(g)
 		require.Len(t, edges, 1)
@@ -305,6 +314,30 @@ func TestIRSATrust_SubOperators(t *testing.T) {
 		{"a negated literal is not a pattern",
 			map[string]any{"StringNotEquals": map[string]any{subKey: "system:serviceaccount:payments:*"}},
 			[]string{"payments:api", "payments:worker", "billing:cron"}},
+		// AWS compares a StringEquals value literally; no ServiceAccount's sub
+		// ends in a star character.
+		{"a star under StringEquals is not a wildcard",
+			map[string]any{"StringEquals": map[string]any{subKey: "system:serviceaccount:payments:*"}},
+			nil},
+		{"a qualified StringLike is still a pattern",
+			map[string]any{"ForAnyValue:StringLike": map[string]any{subKey: "system:serviceaccount:payments:*"}},
+			[]string{"payments:api", "payments:worker"}},
+		// Conditions of one statement are ANDed: the sub must satisfy both.
+		{"a pattern and a literal on sub admit only what satisfies both",
+			map[string]any{
+				"StringLike":   map[string]any{subKey: "system:serviceaccount:payments:*"},
+				"StringEquals": map[string]any{subKey: "system:serviceaccount:payments:api"},
+			},
+			[]string{"payments:api"}},
+		{"a pattern and a literal that no sub satisfies together admit nothing",
+			map[string]any{
+				"StringLike":   map[string]any{subKey: "system:serviceaccount:payments:*"},
+				"StringEquals": map[string]any{subKey: "system:serviceaccount:billing:cron"},
+			},
+			nil},
+		{"a sub that is not a ServiceAccount's admits nothing",
+			map[string]any{"StringEquals": map[string]any{subKey: "repo:acme/api:ref:refs/heads/main"}},
+			nil},
 		{"an aud check alone admits every SA in the cluster",
 			map[string]any{"StringEquals": map[string]any{audKey: "sts.amazonaws.com"}},
 			[]string{"payments:api", "payments:worker", "billing:cron"}},
@@ -325,6 +358,67 @@ func TestIRSATrust_SubOperators(t *testing.T) {
 				subject, ok := serviceAccountSubject(asset.Asset{ID: e.SrcID})
 				require.True(t, ok)
 				got = append(got, subject)
+			}
+			require.ElementsMatch(t, tt.want, got)
+		})
+	}
+}
+
+// A role names every provider it trusts in its trust statements; the
+// collector's federated_provider holds only the first recognised one.
+func TestIRSATrust_EveryFederatedProviderIsEvaluated(t *testing.T) {
+	const (
+		greenProvider = "arn:aws:iam::111122223333:oidc-provider/oidc.eks.eu-west-1.amazonaws.com/id/GREEN"
+		githubOIDC    = "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"
+		roleARN       = "arn:aws:iam::111122223333:role/payments-api"
+	)
+	green := asset.Asset{ID: "arn:aws:eks:eu-west-1:111122223333:cluster/green", Name: "green", Type: "eks_cluster",
+		Metadata: map[string]string{"oidc_provider_arn": greenProvider}}
+	statement := func(principal, subKey, sub string) string {
+		return `{"Effect":"Allow","Action":"sts:AssumeRoleWithWebIdentity","Principal":{"Federated":` + principal +
+			`},"Condition":{"StringEquals":{"` + subKey + `":"` + sub + `"}}}`
+	}
+	const (
+		blueSub  = "oidc.eks.eu-west-1.amazonaws.com/id/ABC123:sub"
+		greenSub = "oidc.eks.eu-west-1.amazonaws.com/id/GREEN:sub"
+		saSub    = "system:serviceaccount:payments:api"
+	)
+	tests := []struct {
+		name          string
+		firstProvider string
+		statements    []string
+		want          []string
+	}{
+		{"two clusters in separate statements", testOIDCProvider,
+			[]string{
+				statement(`"`+testOIDCProvider+`"`, blueSub, saSub),
+				statement(`"`+greenProvider+`"`, greenSub, saSub),
+			},
+			[]string{"blue/namespace/payments/serviceaccount/api", "green/namespace/payments/serviceaccount/api"}},
+		{"two clusters in one statement's principal list", testOIDCProvider,
+			[]string{statement(`["`+testOIDCProvider+`","`+greenProvider+`"]`, blueSub, saSub)},
+			[]string{"blue/namespace/payments/serviceaccount/api", "green/namespace/payments/serviceaccount/api"}},
+		{"a GitHub provider listed first does not hide the cluster", githubOIDC,
+			[]string{
+				statement(`"`+githubOIDC+`"`, "token.actions.githubusercontent.com:sub", "repo:acme/api:ref:refs/heads/main"),
+				statement(`"`+greenProvider+`"`, greenSub, saSub),
+			},
+			[]string{"green/namespace/payments/serviceaccount/api"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			role := asset.Asset{ID: roleARN, Type: "iam_role", Metadata: map[string]string{
+				"federated_provider": tt.firstProvider,
+				"trust_policy":       `{"Statement":[` + strings.Join(tt.statements, ",") + `]}`,
+			}}
+			g := NewGraph([]asset.Asset{
+				eksCluster("blue"), green, role,
+				k8sSA("blue", "payments", "api"), k8sSA("green", "payments", "api"),
+			})
+			var got []string
+			for _, e := range (IRSATrust{}).Correlate(g) {
+				require.Equal(t, roleARN, e.DstID)
+				got = append(got, e.SrcID)
 			}
 			require.ElementsMatch(t, tt.want, got)
 		})

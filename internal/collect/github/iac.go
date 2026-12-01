@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,8 @@ func (c *Collector) collectIaC(ctx context.Context, baseURL, token string, repos
 			defer wg.Done()
 			defer func() {
 				if rec := recover(); rec != nil {
+					repositoryCache(ctx).markIncomplete()
+					repositoryCache(ctx).degrade(coverageUnknown, kindTFResource)
 					log.FromContext(ctx).Error().Interface("panic", rec).Str("repo", r.FullName).Msg("iac scan panicked; skipped")
 				}
 			}()
@@ -98,6 +101,7 @@ func (c *Collector) collectIaC(ctx context.Context, baseURL, token string, repos
 
 // treeEntry is one node in a git tree listing.
 type treeResponse struct {
+	SHA  string `json:"sha"`
 	Tree []struct {
 		Path string `json:"path"`
 		Type string `json:"type"`
@@ -109,7 +113,19 @@ type treeResponse struct {
 // per-repo file ingest here needs it; callers decide what to do about tree.Truncated, which is why it is
 // returned rather than logged in here.
 func (c *Collector) repoTree(ctx context.Context, baseURL, token string, r repo) (treeResponse, bool) {
-	url := fmt.Sprintf("%s/repos/%s/git/trees/%s?recursive=1", baseURL, r.FullName, r.DefaultBranch)
+	cache := repositoryCache(ctx)
+	tree, ok := c.readRepoTree(ctx, baseURL, token, r)
+	if !ok || tree.Tree == nil || tree.Truncated {
+		cache.markIncomplete()
+	}
+	if ok {
+		cache.observeTree(tree.SHA)
+	}
+	return tree, ok
+}
+
+func (c *Collector) readRepoTree(ctx context.Context, baseURL, token string, r repo) (treeResponse, bool) {
+	url := fmt.Sprintf("%s/repos/%s/git/trees/%s?recursive=1", baseURL, r.FullName, escapePath(r.DefaultBranch))
 	if ctx.Err() != nil {
 		return treeResponse{}, false
 	}
@@ -142,16 +158,20 @@ func (c *Collector) repoTree(ctx context.Context, baseURL, token string, r repo)
 // content of every *.tf file (capped). Returns filename → content.
 func (c *Collector) fetchTerraformFiles(ctx context.Context, baseURL, token string, r repo) map[string]string {
 	tree, ok := c.repoTree(ctx, baseURL, token, r)
-	if !ok {
+	if !ok || tree.Tree == nil {
+		repositoryCache(ctx).degrade(coverageUnknown, kindTFResource)
 		return nil
 	}
 	if tree.Truncated {
+		repositoryCache(ctx).degrade(coveragePartial, kindTFResource)
 		log.FromContext(ctx).Warn().Str("repo", r.FullName).Msg("iac: repo tree truncated by GitHub — some .tf files not scanned")
 	}
 
 	files := map[string]string{}
 	for _, e := range tree.Tree {
 		if len(files) >= iacMaxFiles {
+			repositoryCache(ctx).markIncomplete()
+			repositoryCache(ctx).degrade(coveragePartial, kindTFResource)
 			log.FromContext(ctx).Warn().Str("repo", r.FullName).Int("cap", iacMaxFiles).Msg("iac: .tf file cap hit — remaining files not scanned")
 			break
 		}
@@ -161,9 +181,12 @@ func (c *Collector) fetchTerraformFiles(ctx context.Context, baseURL, token stri
 		if isTestFixturePath(e.Path) {
 			continue
 		}
-		if content, ok := c.fetchFileContent(ctx, baseURL, token, r, e.Path); ok {
-			files[e.Path] = content
+		content, ok := c.fetchFileContent(ctx, baseURL, token, r, e.Path)
+		if !ok {
+			repositoryCache(ctx).degrade(coveragePartial, kindTFResource)
+			continue
 		}
+		files[e.Path] = content
 	}
 	return files
 }
@@ -208,37 +231,62 @@ type contentResponse struct {
 	Size     int    `json:"size"`
 }
 
+// fetchFileContent reads one file. A file GitHub will not inline, or one over
+// the size cap, is skipped the same way on every read of the same tree; any
+// other failure marks the repository's read incomplete.
 func (c *Collector) fetchFileContent(ctx context.Context, baseURL, token string, r repo, path string) (string, bool) {
-	url := fmt.Sprintf("%s/repos/%s/contents/%s?ref=%s", baseURL, r.FullName, path, r.DefaultBranch)
+	content, skipped, ok := c.readFileContent(ctx, baseURL, token, r, path)
+	if !ok && !skipped {
+		repositoryCache(ctx).markIncomplete()
+	}
+	return content, ok
+}
+
+func (c *Collector) readFileContent(ctx context.Context, baseURL, token string, r repo, path string) (content string, skipped, ok bool) {
+	url := fmt.Sprintf("%s/repos/%s/contents/%s?ref=%s", baseURL, r.FullName, escapePath(path), neturl.QueryEscape(r.DefaultBranch))
 	if ctx.Err() != nil {
-		return "", false
+		return "", false, false
 	}
 	cache, key := repositoryCache(ctx), repositoryReadKey{URL: url, Token: token}
 	if content, ok := cache.file(key); ok {
-		return content, true
+		return content, false, true
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 
 	var cr contentResponse
 	if err := c.doJSON(req, http.StatusOK, &cr); err != nil {
-		return "", false
+		return "", false, false
 	}
 	if cr.Size > iacMaxFileBytes || cr.Encoding != "base64" {
-		return "", false
+		return "", true, false
 	}
 	// GitHub base64 content is newline-wrapped.
 	decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(cr.Content, "\n", ""))
-	if err != nil || len(decoded) > iacMaxFileBytes || ctx.Err() != nil {
-		return "", false
+	if err != nil || ctx.Err() != nil {
+		return "", false, false
 	}
-	content := string(decoded)
+	if len(decoded) > iacMaxFileBytes {
+		return "", true, false
+	}
+	content = string(decoded)
 	cache.rememberFile(key, content)
-	return content, true
+	return content, false, true
+}
+
+// escapePath escapes a repository path or ref for a URL path, one segment at
+// a time so the separators stay. Unescaped, a "#" or "?" in a file name ends
+// the path there and the request reads some other file, or none.
+func escapePath(p string) string {
+	segments := strings.Split(p, "/")
+	for i, segment := range segments {
+		segments[i] = neturl.PathEscape(segment)
+	}
+	return strings.Join(segments, "/")
 }
 
 func iacSeverity(s string) finding.Severity {

@@ -2,13 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
+
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/v1/google"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,6 +18,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/finding"
 	"github.com/vulngraph/vulngraph/internal/app/forget"
 	"github.com/vulngraph/vulngraph/internal/app/graphstore"
+	"github.com/vulngraph/vulngraph/internal/app/loadset"
 	"github.com/vulngraph/vulngraph/internal/db"
 	"github.com/vulngraph/vulngraph/internal/intel/epss"
 	"github.com/vulngraph/vulngraph/internal/intel/osv"
@@ -197,58 +197,13 @@ func (b beliefFormer) FormBelief(ctx context.Context, in enrich.BeliefInput) err
 	return err
 }
 
-// imageVulnOSVAdapter adapts osv.Client to imagevuln.VulnQuerier, batched: one
-// Query call resolves every package in an image, preserving severity + fixed
-// version.
-type imageVulnOSVAdapter struct{ c *osv.Client }
-
-// errOSVIncomplete: OSV answered, but not in full — an advisory failed to
-// hydrate or a package's ecosystem was refused. The answer is a lower bound, and
-// a scanner that published it would call the missing advisories clean.
-var errOSVIncomplete = errors.New("osv: advisory lookup incomplete")
-
-func (a imageVulnOSVAdapter) VulnsFor(ctx context.Context, pkgs []imagevuln.Package) (map[imagevuln.Package][]imagevuln.Vuln, error) {
-	osvPkgs := make([]osv.Package, len(pkgs))
-	for i, p := range pkgs {
-		osvPkgs[i] = osv.Package{Ecosystem: p.Ecosystem, Name: p.Name, Version: p.Version}
-	}
-	res, incomplete, err := a.c.Query(ctx, osvPkgs)
-	if err != nil {
-		return nil, err
-	}
-	if len(incomplete) > 0 {
-		return nil, fmt.Errorf("%w: %d of %d packages", errOSVIncomplete, len(incomplete), len(pkgs))
-	}
-	out := make(map[imagevuln.Package][]imagevuln.Vuln, len(res))
-	for op, vulns := range res {
-		ip := imagevuln.Package{Ecosystem: op.Ecosystem, Name: op.Name, Version: op.Version}
-		for _, h := range osv.Hits(vulns) {
-			title, description := h.Describe(op.Name)
-			v := imagevuln.Vuln{
-				CheckID:      h.CheckID,
-				Advisory:     h.Advisory(),
-				Title:        title,
-				Description:  description,
-				Severity:     h.Severity,
-				FixedVersion: h.Vuln.FixedVersion(op),
-			}
-			if osv.IsMalicious(h.CheckID) {
-				v.CVE = h.Vuln.CVE()
-			}
-			out[ip] = append(out[ip], v)
-		}
-	}
-	return out, nil
-}
-
 // ladybugSyncFn wraps a graphstore.Service as a jobs.LadybugSyncer closure.
-// On each sync it reads the topology_version from sync_state:
-//   - unchanged since the last sync → RefreshSignals (no Ladybug rebuild, fast)
-//   - changed or unknown → SyncFromSources, which decides rebuild-vs-skip via
-//     its load-digest gate
+// Each sync goes through graphstore.Service.SyncIfLoadSetChanged, which reads
+// the load-set marker and reads the whole load set from ClickHouse only when a
+// writer changed it, a write is in flight, or the safety interval elapsed.
 //
 // Returns nil when svc is nil (ladybug disabled).
-func ladybugSyncFn(svc *graphstore.Service, assetSvc *asset.Service, findingSvc *finding.Service, chClient *db.CH, epssCache *epss.Cache, metrics *obs.Metrics) jobs.LadybugSyncer {
+func ladybugSyncFn(svc *graphstore.Service, assetSvc *asset.Service, findingSvc *finding.Service, marker *loadset.Service, epssCache *epss.Cache, metrics *obs.Metrics) jobs.LadybugSyncer {
 	if svc == nil {
 		return nil
 	}
@@ -259,67 +214,19 @@ func ladybugSyncFn(svc *graphstore.Service, assetSvc *asset.Service, findingSvc 
 	svc.WithSyncMetrics(metrics)
 
 	return jobs.LadybugSyncFn(func(ctx context.Context) error {
-		topoVersion, err := readTopologyVersion(ctx, chClient)
-		if err == nil && topoVersion != 0 && topoVersion == svc.LastTopologyVersion() {
-			// Topology unchanged — fast signal-only refresh.
-			return svc.RefreshSignals(ctx, signals)
-		}
-		// Topology changed (or first sync, or version read failed) — hand off to
-		// SyncFromSources, which owns the real rebuild-vs-skip decision via its
-		// own load-digest gate. SyncFromSources records the sync path and the
-		// rebuild duration itself.
 		ctx, end := obs.SpanJob(ctx, "ladybug.rebuild")
 		defer end()
-		return svc.SyncFromSources(ctx, topoVersion, assetSvc, assetSvc, signals)
+		return svc.SyncIfLoadSetChanged(ctx, loadSetMarker{marker}, assetSvc, assetSvc, signals)
 	})
 }
 
-const readTopoVersionQ = `SELECT max(version) FROM sync_state FINAL WHERE key = 'topology_version'`
+// loadSetMarker adapts loadset.Service to graphstore.LoadSetMarker, so
+// graphstore needn't import the loadset domain.
+type loadSetMarker struct{ svc *loadset.Service }
 
-// toUnixTimestamp64Milli gives millisecond resolution so two correlate sweeps
-// completing within the same wall-clock second get distinct versions.
-// toUnixTimestamp (second precision) would let the second run silently skip a
-// full Ladybug rebuild even though topology changed.
-const bumpTopoVersionQ = `INSERT INTO sync_state (key, version) VALUES ('topology_version', toUnixTimestamp64Milli(now64()))`
-
-// readTopologyVersion reads the current topology version from sync_state.
-// Returns 0 on error or when the table doesn't exist yet (migration not applied).
-func readTopologyVersion(ctx context.Context, ch *db.CH) (uint64, error) {
-	var version uint64
-	err := ch.Select(ctx, func(rows driver.Rows) error {
-		for rows.Next() {
-			if err := rows.Scan(&version); err != nil {
-				return err
-			}
-		}
-		return rows.Err()
-	}, readTopoVersionQ)
-	if err != nil {
-		return 0, err
-	}
-	return version, nil
-}
-
-// bumpTopologyVersion writes a new monotonic topology_version to sync_state.
-// Called by the correlate worker after every completed full sweep, whether or not
-// topology changed.
-func bumpTopologyVersion(ctx context.Context, ch *db.CH) error {
-	return ch.Exec(ctx, bumpTopoVersionQ)
-}
-
-// topologyBumperFn returns a jobs.TopologyBumper backed by a CH Exec call.
-// Returns nil when ch is nil (CH not configured).
-func topologyBumperFn(ch *db.CH) jobs.TopologyBumper {
-	if ch == nil {
-		return nil
-	}
-	return topologyBumperCH{ch: ch}
-}
-
-type topologyBumperCH struct{ ch *db.CH }
-
-func (t topologyBumperCH) BumpTopologyVersion(ctx context.Context) error {
-	return bumpTopologyVersion(ctx, t.ch)
+func (m loadSetMarker) LoadSetState(ctx context.Context) (uint64, bool, error) {
+	st, err := m.svc.State(ctx)
+	return st.Version, st.WritesOpen, err
 }
 
 // graphSignalSource adapts finding.Service to graphstore.SignalSource, mapping
@@ -385,7 +292,7 @@ func (g *graphCtxSvc) PrivescBucket(ctx context.Context, resourceID string) (str
 	}
 	count := 0
 	for _, f := range findings {
-		if f.Type == "ciem_privesc" {
+		if f.Type == "ciem_privesc" && !f.Resolved() {
 			count++
 		}
 	}
@@ -440,7 +347,7 @@ func imageVulnSource(ctx context.Context, getenv func(string) string, feeds jobs
 		logger.Warn().Msg("worker: image-vuln scanner DISABLED — no OS-package visibility into container images")
 		return nil, nil
 	}
-	osvAdapter := imageVulnOSVAdapter{osv.NewClient()}
+	osvAdapter := imagevuln.OSVAdapter{Client: osv.NewClient()}
 	if root := strings.TrimSpace(getenv("IMAGE_SCAN_ROOT")); root != "" {
 		logger.Info().Str("root", root).Msg("worker: image-vuln scanner enabled (local rootfs source)")
 		return imagevuln.New(imagevuln.LocalImageSource{Root: root}, osvAdapter).

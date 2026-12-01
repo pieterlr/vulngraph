@@ -75,6 +75,12 @@ type stagedView interface {
 
 type stagedViewLoader interface {
 	StageView(context.Context, []string, StagedViewLimits) (stagedView, error)
+	// StageRows adds live rows of the given types to a snapshot StageView
+	// returned: every row when ids is nil, otherwise only those IDs.
+	StageRows(ctx context.Context, snapshot stagedView, types, ids []string) error
+	// StageReferencing adds the live rows of the given types that name one of
+	// ref.ids the way ref.kind reads them. It may add a row that does not.
+	StageReferencing(ctx context.Context, snapshot stagedView, types []string, ref stagedReference) error
 }
 
 // WithStagedViews uses a complete disk-backed source and bounded rule replay.
@@ -88,11 +94,16 @@ func (s *Service) correlateStaged(ctx context.Context, rules []Rule, version tim
 	if !ok {
 		return 0, fmt.Errorf("staged correlate: repository has no snapshot support")
 	}
-	types := neededTypesFor(rules)
-	if changed == nil {
-		types = correlationTypes
+	types := correlationTypes
+	var scope partialScope
+	if changed != nil {
+		scope = partialScopeFor(rules, typesOf(changed))
+		types = scope.full
 	}
 	snapshot, err := loader.StageView(ctx, types, *s.staged)
+	if err == nil && changed != nil {
+		err = stagePartialRows(ctx, loader, snapshot, scope, changed, *s.staged)
+	}
 	if snapshot == nil {
 		return 0, fmt.Errorf("staged correlate: %w", err)
 	}
@@ -174,6 +185,16 @@ func (s *Service) correlateStaged(ctx context.Context, rules []Rule, version tim
 		}
 		return nil
 	}
+	var narrow stagedNarrowing
+	if changed != nil {
+		narrow.firewallAccounts = make(map[string]bool)
+		for _, account := range changedFirewallAccounts(changed) {
+			narrow.firewallAccounts[account] = true
+		}
+		if scope.dnsByValue {
+			narrow.dnsTargets = changedSet
+		}
+	}
 	// Pending live verification is a result of the entire successful pass. Keep
 	// stateful rules private until output publication succeeds, including when a
 	// later rule or annotation hits its budget. Correlation jobs remain serialized.
@@ -184,7 +205,7 @@ func (s *Service) correlateStaged(ctx context.Context, rules []Rule, version tim
 			pending[original] = staged
 			rule = staged
 		}
-		if err := s.runStagedRule(ctx, snapshot, rule, run); err != nil {
+		if err := s.runStagedRule(ctx, snapshot, rule, narrow, run); err != nil {
 			return 0, fmt.Errorf("staged rule %s: %w", rule.Name(), err)
 		}
 	}
@@ -206,16 +227,22 @@ func (s *Service) correlateStaged(ctx context.Context, rules []Rule, version tim
 	return count, nil
 }
 
-func (s *Service) runStagedRule(ctx context.Context, snapshot stagedView, rule Rule, run func(Rule, []asset.Asset) error) error {
-	types := rule.InterestedIn()
-	var contextTypes []string
-	var anchor string
+// stagedRuleInput splits the types a rule reads. A rule with context sees
+// every context row together with one page of the remaining types at a time,
+// so a page row's edges may depend on that row and the context only. A nil
+// context means the rule needs all of its types at once.
+func stagedRuleInput(rule Rule) (types, contextTypes []string, anchor string) {
+	types = rule.InterestedIn()
 	switch rule.(type) {
 	case ExecutesAs:
 		// This index is metadata-driven for every type in the captured view.
 		// InterestedIn controls partial activation, not the full-sweep index.
 		types = correlationTypes
-		contextTypes = []string{"iam_role", "gcp_service_account", "azure_service_principal", "azure_managed_identity"}
+		// The ServiceAccount and its cluster are context too: the trust check
+		// behind an annotation-derived edge reads them with the role, and a
+		// verdict must not depend on which rows share a page.
+		contextTypes = []string{"iam_role", "gcp_service_account", "azure_service_principal", "azure_managed_identity",
+			"k8s_service_account", "eks_cluster"}
 	case EC2InstanceProfile:
 		contextTypes = []string{"iam_role"}
 	case InternetReachability:
@@ -233,6 +260,10 @@ func (s *Service) runStagedRule(ctx context.Context, snapshot stagedView, rule R
 		contextTypes = []string{"k8s_service_account"}
 	case DeploysTo:
 		contextTypes = []string{"github_repo"}
+	case ImageOwnership:
+		// Confidence counts the repos declaring an image, never the live
+		// images, so each image is graded against the declarations alone.
+		contextTypes = []string{"declared_image_build", "github_repo"}
 	case TFOwnership:
 		anchor = "declared_tf_resource"
 		contextTypes = []string{anchor}
@@ -241,6 +272,92 @@ func (s *Service) runStagedRule(ctx context.Context, snapshot stagedView, rule R
 	case GCPFirewallApplies, GCPFirewallReachability:
 		anchor = "gcp_firewall"
 	}
+	return types, contextTypes, anchor
+}
+
+// stagedRefKind is how a rule finds the context rows one page row depends on.
+type stagedRefKind int
+
+const (
+	// refFull: the rule matches by something other than the context row's ID,
+	// so every row of the page types may read a changed context row.
+	refFull stagedRefKind = iota
+	// refValue: a metadata key of the page row holds one context ID, compared whole.
+	refValue
+	// refList: a metadata key holds context IDs the way splitValues reads them.
+	refList
+	// refPodServiceAccount: the context ID is the one serviceAccountIDFor
+	// derives from a pod.
+	refPodServiceAccount
+	// refDeclaredTarget: the context row names the page row's ID instead, in
+	// target_arn or else target_id.
+	refDeclaredTarget
+	// refAccount: the page row reads the context rows of its own non-empty
+	// account, so the IDs to look for are accounts.
+	refAccount
+	// refDNSValue: the IDs to look for are dnsTargetKeys of the row.
+	refDNSValue
+)
+
+// stagedContextRef says which page rows read one context type of a rule.
+type stagedContextRef struct {
+	pages []string // nil is every page type of the rule
+	kind  stagedRefKind
+	keys  []string
+}
+
+// stagedReference is one reference with the context IDs to look for.
+type stagedReference struct {
+	kind stagedRefKind
+	keys []string
+	ids  []string
+}
+
+// stagedContextRefs states, per context type of a rule, every way a page row
+// reads a row of that type. A page type no entry lists does not read the
+// context type at all. A context type that is absent has no exact statement
+// and counts as refFull for every page type.
+func stagedContextRefs(rule Rule) map[string][]stagedContextRef {
+	switch rule.(type) {
+	case EC2InstanceProfile:
+		return map[string][]stagedContextRef{"iam_role": {{kind: refValue, keys: []string{"iam_role_arn"}}}}
+	case ExecutesAs:
+		byExecRole := []stagedContextRef{{kind: refValue, keys: []string{"exec_role"}}}
+		return map[string][]stagedContextRef{"iam_role": byExecRole, "gcp_service_account": byExecRole,
+			"azure_service_principal": byExecRole, "azure_managed_identity": byExecRole}
+	case SharedSecurityGroup:
+		return map[string][]stagedContextRef{"security_group": {{kind: refList, keys: []string{"security_groups", "nsg_ids"}}}}
+	case InternetReachability:
+		return map[string][]stagedContextRef{
+			// An Azure VM names its NSGs inside the nic_nsgs JSON and matches
+			// them case-insensitively, which no exact condition here mirrors.
+			"security_group": {{pages: []string{"ec2_instance"}, kind: refList, keys: []string{"security_groups"}}, {pages: []string{"azure_vm"}}},
+			// A firewall governs instances of its own project only.
+			"gcp_firewall": {{pages: []string{"gce_instance"}, kind: refAccount}},
+			// A public IP is its own entry point; no page row reads it.
+			"azure_public_ip": {},
+		}
+	case K8sPodServiceAccount:
+		return map[string][]stagedContextRef{"k8s_service_account": {{pages: []string{"k8s_pod"}, kind: refPodServiceAccount}}}
+	case TFOwnership:
+		return map[string][]stagedContextRef{"declared_tf_resource": {{kind: refDeclaredTarget}}}
+	}
+	return nil
+}
+
+// stagedNarrowing limits the rules that group their input to the groups a
+// partial snapshot holds completely. The zero value is a full sweep.
+type stagedNarrowing struct {
+	// firewallAccounts are the projects the firewall rules run for; nil is
+	// every project.
+	firewallAccounts map[string]bool
+	// dnsTargets are the changed IDs whose values DNS resolution runs for; nil
+	// is every value.
+	dnsTargets map[string]bool
+}
+
+func (s *Service) runStagedRule(ctx context.Context, snapshot stagedView, rule Rule, narrow stagedNarrowing, run func(Rule, []asset.Asset) error) error {
+	types, contextTypes, anchor := stagedRuleInput(rule)
 	// Absence is usable only after StageView has successfully consumed the whole
 	// source. Still call the rule once: stateful empty-sweep resets are required.
 	if anchor != "" && snapshot.Count([]string{anchor}) == 0 {
@@ -248,9 +365,12 @@ func (s *Service) runStagedRule(ctx context.Context, snapshot stagedView, rule R
 	}
 	switch rule.(type) {
 	case DNSPointsTo:
-		return s.runStagedDNS(ctx, snapshot)
+		return s.runStagedDNS(ctx, snapshot, narrow.dnsTargets)
 	case GCPFirewallApplies, GCPFirewallReachability:
 		for _, account := range snapshot.Accounts([]string{"gcp_firewall"}) {
+			if narrow.firewallAccounts != nil && !narrow.firewallAccounts[account] {
+				continue
+			}
 			input, err := s.readStagedContext(ctx, snapshot, types, &account)
 			if err != nil {
 				return err

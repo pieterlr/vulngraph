@@ -25,6 +25,7 @@ type envelopeCollector struct {
 	trace    *envelopeTrace
 	hold     time.Duration // modeled wait while a whole Result remains allocated
 	scopes   []envelopeScope
+	dense    *envelopeDensePlan
 }
 
 func envelopeSizes(connectors, resources int) []int {
@@ -71,7 +72,13 @@ func envelopeAsset(connector, index, revision int, now time.Time, scope envelope
 	return a
 }
 
-func (c *envelopeCollector) Collect(ctx context.Context, cfg map[string]string) (_ collect.Result, resultErr error) {
+func (c *envelopeCollector) Collect(ctx context.Context, cfg map[string]string) (collect.Result, error) {
+	return collect.CollectAll(ctx, c, cfg)
+}
+
+// CollectStream hands the findings over in chunks of the size the sync worker
+// records, so at most one chunk of them is allocated at a time.
+func (c *envelopeCollector) CollectStream(ctx context.Context, cfg map[string]string, emit func([]finding.Finding) error) (_ collect.Result, resultErr error) {
 	index, err := strconv.Atoi(cfg["index"])
 	if err != nil {
 		return collect.Result{}, err
@@ -86,6 +93,7 @@ func (c *envelopeCollector) Collect(ctx context.Context, cfg map[string]string) 
 	scope := c.scopes[index]
 	mode, revision := c.mode.Load(), int(c.revision.Load())
 	out := collect.Result{Assets: make([]asset.Asset, 0, n), Edges: make([]asset.Edge, 0, n-1), Partial: mode == 1}
+	var batch []finding.Finding
 	for i := 0; i < n; i++ {
 		if err := ctx.Err(); err != nil {
 			return collect.Result{}, err
@@ -102,15 +110,26 @@ func (c *envelopeCollector) Collect(ctx context.Context, cfg map[string]string) 
 			out.Edges = append(out.Edges, asset.Edge{SrcID: a.ID, DstID: target, SrcType: a.Type,
 				DstType: targetType, EdgeType: edgeType})
 		}
-		if i%100 == 1 {
+		if c.dense != nil {
+			batch = c.dense.findings(a, index, i, revision, now, batch)
+		} else if i%100 == 1 {
 			severity := finding.SeverityHigh
 			if revision > 0 {
 				severity = finding.SeverityCritical
 			}
-			out.Findings = append(out.Findings, finding.Finding{ID: "finding-" + a.ID, Source: "envelope_provider", Type: "misconfiguration",
+			batch = append(batch, finding.Finding{ID: "finding-" + a.ID, Source: "envelope_provider", Type: "misconfiguration",
 				Severity: severity, Title: "Synthetic observed configuration", ResourceID: a.ID, ResourceType: a.Type,
 				Region: a.Region, CheckID: "envelope-configuration", DetectedAt: now})
 		}
+		if len(batch) >= findingRecordChunk {
+			if err := emit(batch); err != nil {
+				return collect.Result{}, err
+			}
+			batch = nil
+		}
+	}
+	if err := emit(batch); err != nil {
+		return collect.Result{}, err
 	}
 	_, workloadType := scope.types()
 	count := len(out.Assets) - 1

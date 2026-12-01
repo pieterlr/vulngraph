@@ -2,6 +2,7 @@ package correlate
 
 import (
 	"encoding/json"
+	"net/url"
 	"sort"
 	"strconv"
 	"testing"
@@ -59,6 +60,28 @@ func TestFederationTrust_SubjectMatching(t *testing.T) {
 		{"a star before the name is as broad as IAM makes it",
 			`,"Condition":{"StringLike":{"token.actions.githubusercontent.com:sub":"repo:*/infra"}}`,
 			[]string{"acme-labs/tool", "acme/api", "acme/infra", "otherorg/infra"}},
+		// AWS compares a StringEquals value literally, so these name a sub
+		// containing a star character, which GitHub never issues.
+		{"a star in the repo under StringEquals matches nothing",
+			`,"Condition":{"StringEquals":{"token.actions.githubusercontent.com:sub":"repo:acme/*"}}`,
+			nil},
+		{"a star in the ref under StringEquals matches nothing",
+			`,"Condition":{"StringEquals":{"token.actions.githubusercontent.com:sub":"repo:acme/api:*"}}`,
+			nil},
+		{"a qualified StringLike is still a pattern",
+			`,"Condition":{"ForAnyValue:StringLike":{"token.actions.githubusercontent.com:sub":"repo:acme/*:ref:refs/heads/main"}}`,
+			[]string{"acme/api", "acme/infra"}},
+		// Conditions of one statement are ANDed: only a sub that satisfies both.
+		{"a literal and a pattern on sub admit only what satisfies both",
+			`,"Condition":{` +
+				`"StringEquals":{"token.actions.githubusercontent.com:sub":["repo:acme/api:ref:refs/heads/main","repo:acme/infra:ref:refs/heads/main"]},` +
+				`"StringLike":{"token.actions.githubusercontent.com:sub":"repo:acme/api:*"}}`,
+			[]string{"acme/api"}},
+		{"two patterns on sub admit only repos both can match",
+			`,"Condition":{` +
+				`"StringLike":{"token.actions.githubusercontent.com:sub":"repo:acme/*"},` +
+				`"StringLikeIfExists":{"token.actions.githubusercontent.com:sub":"repo:acme/a*"}}`,
+			[]string{"acme/api"}},
 		{"no sub condition trusts every repo",
 			`,"Condition":{"StringEquals":{"token.actions.githubusercontent.com:aud":"sts.amazonaws.com"}}`,
 			[]string{"acme-labs/tool", "acme/api", "acme/infra", "otherorg/infra"}},
@@ -69,6 +92,29 @@ func TestFederationTrust_SubjectMatching(t *testing.T) {
 			require.Equal(t, tc.want, federatedRepos(g))
 		})
 	}
+}
+
+// Two pattern conditions are checked one at a time, which cannot prove a single
+// token satisfies both, so that edge says it is approximate. A repo an exact
+// statement also admits keeps the exact edge.
+func TestFederationTrust_TwoPatternConditionsAreMediumConfidence(t *testing.T) {
+	const twoPatterns = `{"Effect":"Allow",` +
+		`"Principal":{"Federated":"arn:aws:iam::1:oidc-provider/token.actions.githubusercontent.com"},` +
+		`"Condition":{` +
+		`"StringLike":{"token.actions.githubusercontent.com:sub":"repo:acme/*"},` +
+		`"StringLikeIfExists":{"token.actions.githubusercontent.com:sub":"repo:*:ref:refs/heads/main"}}}`
+	const exact = `{"Effect":"Allow",` +
+		`"Principal":{"Federated":"arn:aws:iam::1:oidc-provider/token.actions.githubusercontent.com"},` +
+		`"Condition":{"StringEquals":{"token.actions.githubusercontent.com:sub":"repo:acme/api:ref:refs/heads/main"}}}`
+	doc := `{"Statement":[` + twoPatterns + `,` + exact + `]}`
+	role := asset.Asset{ID: "arn:aws:iam::1:role/ci", Type: "iam_role", Metadata: map[string]string{"trust_policy": doc}}
+	g := NewGraph([]asset.Asset{role, {ID: "acme/api", Type: "github_repo"}, {ID: "acme/infra", Type: "github_repo"}})
+
+	confidence := map[string]string{}
+	for _, e := range (FederationTrust{}).Correlate(g) {
+		confidence[e.SrcID] = e.Properties["confidence"]
+	}
+	require.Equal(t, map[string]string{"acme/api": "", "acme/infra": confidenceMedium}, confidence)
 }
 
 func TestGitHubSubjectMatchesRepo(t *testing.T) {
@@ -144,4 +190,41 @@ func TestExtractOIDCSubs_IfExistsSubIsASubject(t *testing.T) {
 
 	require.Equal(t, []string{"carol@example.com"},
 		extractOIDCSubs(asset.Asset{Type: "iam_role", Metadata: map[string]string{"policies": string(policies)}}))
+}
+
+// A Deny's sub names who is refused, and a role with one trust statement
+// stores it as a single object rather than an array.
+func TestExtractOIDCSubs_EffectAndStatementShape(t *testing.T) {
+	const allow = `{"Effect":"Allow","Principal":{"Federated":"accounts.google.com"},` +
+		`"Condition":{"StringEquals":{"accounts.google.com:sub":"dana@example.com"}}}`
+	const deny = `{"Effect":"Deny","Principal":{"Federated":"accounts.google.com"},` +
+		`"Condition":{"StringEquals":{"accounts.google.com:sub":"erin@example.com"}}}`
+	tests := []struct {
+		name string
+		doc  string
+		want []string
+	}{
+		{"a Deny's sub is not a subject", `{"Statement":[` + allow + `,` + deny + `]}`, []string{"dana@example.com"}},
+		{"a Deny alone admits nobody", `{"Statement":[` + deny + `]}`, nil},
+		{"single-object Statement", `{"Statement":` + allow + `}`, []string{"dana@example.com"}},
+		{"percent-encoded document", url.PathEscape(`{"Statement":` + allow + `}`), []string{"dana@example.com"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			role := asset.Asset{Type: "iam_role", Metadata: map[string]string{"trust_policy": tt.doc}}
+			require.Equal(t, tt.want, extractOIDCSubs(role))
+		})
+	}
+}
+
+// Two identities can share an email (one per IdP); which one a role's sub
+// links to must not depend on the order the view returns them in.
+func TestHumanByEmail_IsIndependentOfViewOrder(t *testing.T) {
+	okta := asset.Asset{ID: "okta:user/1", Type: "human_identity", Domain: "Dana@example.com"}
+	google := asset.Asset{ID: "google:user/9", Type: "human_identity", Domain: "dana@example.com"}
+	for _, view := range [][]asset.Asset{{okta, google}, {google, okta}} {
+		got, ok := NewGraph(view).HumanByEmail("dana@example.com")
+		require.True(t, ok)
+		require.Equal(t, "google:user/9", got.ID)
+	}
 }

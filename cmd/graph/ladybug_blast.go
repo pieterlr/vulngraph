@@ -91,6 +91,30 @@ type ladybugGraphCtx struct {
 	}
 }
 
+// SignalGeneration lets the enrichment drift sweep skip a pass while the graph
+// serves the signals a completed pass already checked. A graph that cannot
+// report one is treated as unknown, which never skips.
+func (g *ladybugGraphCtx) SignalGeneration() (uint64, bool) {
+	source, ok := g.graph.(interface{ SignalGeneration() (uint64, bool) })
+	if !ok {
+		return 0, false
+	}
+	return source.SignalGeneration()
+}
+
+// TakeSignalDelta names the resources whose graph inputs changed, so the
+// drift sweep can recheck only their findings. See
+// graphstore.Service.TakeSignalDelta.
+func (g *ladybugGraphCtx) TakeSignalDelta(since uint64) ([]string, uint64, bool) {
+	source, ok := g.graph.(interface {
+		TakeSignalDelta(uint64) ([]string, uint64, bool)
+	})
+	if !ok {
+		return nil, 0, false
+	}
+	return source.TakeSignalDelta(since)
+}
+
 func (g *ladybugGraphCtx) IsExposedEdge(ctx context.Context, resourceID string) (bool, error) {
 	if g.graph.Ready() {
 		// TryNodeSignals (non-blocking): a cache hit is free; on a miss it returns
@@ -151,9 +175,11 @@ func (g *ladybugGraphCtx) PrivescBucket(ctx context.Context, resourceID string) 
 	if err != nil {
 		return "0", err
 	}
+	// Open findings only, as the graph's own count is: a bucket that counted
+	// resolved ones would change whenever a lookup moved between the two paths.
 	count := 0
 	for _, f := range findings {
-		if f.Type == "ciem_privesc" {
+		if f.Type == "ciem_privesc" && !f.Resolved() {
 			count++
 		}
 	}

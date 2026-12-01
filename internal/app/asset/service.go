@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/vulngraph/vulngraph/internal/graphschema"
@@ -69,6 +70,7 @@ const (
 type Service struct {
 	repo           Repo
 	deletionProofs DeletionProofs
+	loadSet        LoadSetMarker // nil = load-set writes are not recorded
 }
 
 type DeletionProofs interface {
@@ -94,6 +96,20 @@ func (s *Service) ChangeLog(ctx context.Context, assetID string, limit int) ([]F
 
 // Ingest stores a batch of assets and their edges.
 func (s *Service) Ingest(ctx context.Context, assets []Asset, edges []Edge) error {
+	_, err := s.IngestStamped(ctx, assets, edges)
+	return err
+}
+
+// IngestStamped is Ingest for a caller that goes on to read the batch's
+// liveness stamps back as "observed by this run". stamped is false when the
+// batch was not written (see RestampWriteInterval): the stored rows then carry
+// an earlier run's last_seen, and reading that as absence would call the whole
+// batch gone.
+func (s *Service) IngestStamped(ctx context.Context, assets []Asset, edges []Edge) (stamped bool, err error) {
+	return s.stampedWrite(ctx, assets, edges, nil, func() error { return s.ingest(ctx, assets, edges) })
+}
+
+func (s *Service) ingest(ctx context.Context, assets []Asset, edges []Edge) error {
 	s.pinFirstDiscoveredAt(ctx, assets)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("Ingest: observation interrupted: %w", err)
@@ -109,15 +125,21 @@ func (s *Service) Ingest(ctx context.Context, assets []Asset, edges []Edge) erro
 
 // IngestEdges stores computed edges (correlate output).
 func (s *Service) IngestEdges(ctx context.Context, edges []Edge) error {
-	if err := s.repo.UpsertEdges(ctx, edges); err != nil {
-		return fmt.Errorf("IngestEdges: %w", err)
-	}
-	return nil
+	return s.markedWrite(ctx, nil, edges, nil, func() error {
+		if err := s.repo.UpsertEdges(ctx, edges); err != nil {
+			return fmt.Errorf("IngestEdges: %w", err)
+		}
+		return nil
+	})
 }
 
 // IngestAssets upserts a batch of assets (correlate output, e.g. a rule
 // annotating an existing asset's metadata rather than emitting an edge).
 func (s *Service) IngestAssets(ctx context.Context, assets []Asset) error {
+	return s.markedWrite(ctx, assets, nil, nil, func() error { return s.ingestAssets(ctx, assets) })
+}
+
+func (s *Service) ingestAssets(ctx context.Context, assets []Asset) error {
 	s.pinFirstDiscoveredAt(ctx, assets)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("IngestAssets: observation interrupted: %w", err)
@@ -584,13 +606,16 @@ func (s *Service) hopEdges(ctx context.Context, frontier []string, dir Direction
 		}
 		edges = append(edges, in...)
 	}
-	return edges, nil
+	// A claim the cloud refuses is stored, not a relationship anything reaches
+	// along: no direction of the walk follows it.
+	return slices.DeleteFunc(edges, func(e Edge) bool { return graphschema.IsClaimEdge(e.EdgeType) }), nil
 }
 
 // attackFollowsOut / attackFollowsIn report whether an attacker-direction walk
 // follows an edge type src→dst / dst→src.
 func attackFollowsOut(edgeType string) bool {
-	return graphschema.AttackDirection(edgeType) != graphschema.DirReverse
+	d := graphschema.AttackDirection(edgeType)
+	return d != graphschema.DirReverse && d != graphschema.DirNone
 }
 
 func attackFollowsIn(edgeType string) bool {
@@ -648,9 +673,18 @@ func farEndpoints(e Edge, frontier []string, dir Direction, seen map[string]bool
 // CHRepo.PurgeAccount for why this exists as a separate, explicit action
 // rather than a staleness sweep, and why it is never called automatically.
 func (s *Service) PurgeAccount(ctx context.Context, provider, accountID string) (int, error) {
+	if err := s.holdLoadSet(ctx); err != nil {
+		return 0, fmt.Errorf("PurgeAccount: %w", err)
+	}
 	n, err := s.repo.PurgeAccount(ctx, provider, accountID)
 	if err != nil {
 		return 0, fmt.Errorf("PurgeAccount: %w", err)
+	}
+	// Held again once the delete is submitted: a writer that ran between the
+	// first hold and the delete stored a digest for rows the delete then
+	// removed, and would otherwise leave its next identical write out.
+	if err := s.holdLoadSet(ctx); err != nil {
+		return n, fmt.Errorf("PurgeAccount: %w", err)
 	}
 	return n, nil
 }
@@ -683,9 +717,15 @@ func (s *Service) AssetMetadata(ctx context.Context, id string) (map[string]stri
 // given asset IDs — see CHRepo.PurgeEdgesForAssets for why PurgeAccount alone
 // leaves a purged account's topology dangling in the graph.
 func (s *Service) PurgeEdgesForAssets(ctx context.Context, ids []string) (int, error) {
+	if err := s.holdLoadSet(ctx); err != nil {
+		return 0, fmt.Errorf("PurgeEdgesForAssets: %w", err)
+	}
 	n, err := s.repo.PurgeEdgesForAssets(ctx, ids)
 	if err != nil {
 		return 0, fmt.Errorf("PurgeEdgesForAssets: %w", err)
+	}
+	if err := s.holdLoadSet(ctx); err != nil {
+		return n, fmt.Errorf("PurgeEdgesForAssets: %w", err)
 	}
 	return n, nil
 }

@@ -161,11 +161,11 @@ var metadataProjectedKeys = []string{
 	"iam_role_arn", "in_public_subnet", "in_public_subnet_v6", "iam.gke.io/gcp-service-account", "image", "images", "ingress", "ingress_rules",
 	"internet_exportable", "ipv6_addresses", "kind", "live_type", "manifest_key", "match", "namespace",
 	"network", "network_tags", "nic_nsgs", "nsg_ids", "oidc_issuer", "oidc_provider_arn",
-	"organization_membership", "organization_policies", "open_to_internet", "owner_kind", "owner_name", "path", "permission_boundary_complete", "permissions",
+	"organization_membership", "organization_policies", "open_to_internet", "owner_kind", "owner_name", "path", "permission_boundary_complete", "permissions", "permissions_complete",
 	"physical_name", "policies", "policies_complete", "priority", "project", "provider", "public",
 	"public_access", "publicly_accessible", "repo", "scheme_assumed", "security_groups", "selector",
 	"service_account", "source_ranges", "source_sas", "source_restricted", "source_tags", "target_arn", "target_id", "target_sa",
-	"target_sas", "target_tags", "type", "value", "values", "workflow_path",
+	"target_sas", "target_tags", "trust_policy", "type", "value", "values", "workflow_path",
 }
 
 // projectMetadataExpr wraps an argMax(metadata, synced_at) aggregate with a

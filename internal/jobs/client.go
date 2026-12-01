@@ -23,6 +23,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/collect"
 	"github.com/vulngraph/vulngraph/internal/distro"
 	"github.com/vulngraph/vulngraph/internal/intel/updateinfo"
+	"github.com/vulngraph/vulngraph/internal/jobs/enrichwork"
 	"github.com/vulngraph/vulngraph/internal/obs"
 	"github.com/vulngraph/vulngraph/internal/scanner/imagevuln"
 	"github.com/vulngraph/vulngraph/internal/worklimit"
@@ -106,11 +107,9 @@ const (
 	// CorrelateArgs.InsertOpts bounds retries so a failing sweep can't overlap
 	// the next one.
 	defaultCorrelateInterval = 30 * time.Minute
-	// defaultEnrichInterval is the backstop sweep cadence. 15m (with
-	// enrichSweepMax per tick) provides fallback recovery and
-	// propagates KEV/EPSS drift within 15m; once the backlog clears, Phase 1
-	// no-ops and the change-gate makes most drift-pass findings cache-skips, so
-	// the frequent ticks are cheap.
+	// defaultEnrichInterval triggers the backstop sweep every 15m. Startup
+	// staggering, an existing singleton, finite-pass work and resource pressure
+	// can delay completion; this interval is not a scoring freshness guarantee.
 	defaultEnrichInterval = 15 * time.Minute
 	// adjudicateInterval: the severity adjudication sweep. Every 30
 	// min picks up newly-drifted high-band findings; the per-sweep cap and the
@@ -292,12 +291,10 @@ type Deps struct {
 	// LadybugSync rebuilds the Ladybug embedded graph after each correlate sweep.
 	// Nil disables Ladybug sync. See ladybugSyncFn in worker.go.
 	LadybugSync LadybugSyncer
-	// TopologyBumper increments the topology version in sync_state after
-	// each full correlate sweep. The Ladybug sync closure takes the signal-only
-	// path when the version has not moved, so a failed bump defers that sweep's
-	// topology to the next successful bump or a worker restart. Nil disables
-	// version bumping.
-	TopologyBumper TopologyBumper
+	// LoadSet records correlation sweeps against the graph load-set marker, so
+	// the Ladybug sync can skip reading a load set no writer changed. Nil
+	// disables recording; the sync closure must then not gate on the marker.
+	LoadSet LoadSetStreams
 	// Intel drives domain squatting / phishing domain monitoring. Nil disables
 	// DomainMonitorWorker registration.
 	Intel *intel.Service
@@ -362,15 +359,16 @@ func NewClient(pool *pgxpool.Pool, deps Deps) (*river.Client[pgx.Tx], error) {
 	// restart. Only the leader enqueues.
 	periodic := buildPeriodicJobs(deps.periodicConfig())
 
-	middleware := WorkerMiddleware(deps.Capacity, deps.Metrics)
+	middleware := WorkerMiddleware(deps.Capacity, deps.Metrics, enrichwork.NewRepo(pool))
 	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Queues:            consumedQueues(rescueOnly),
-		Workers:           workers,
-		ErrorHandler:      jobErrorLogger{},
-		PeriodicJobs:      periodic,
-		Middleware:        middleware,
-		ReindexerSchedule: reindexerSchedule,
-		SoftStopTimeout:   workerSoftStopTimeout,
+		RescueStuckJobsAfter: capacityRescueAfter,
+		Queues:               consumedQueues(rescueOnly),
+		Workers:              workers,
+		ErrorHandler:         jobErrorLogger{},
+		PeriodicJobs:         periodic,
+		Middleware:           middleware,
+		ReindexerSchedule:    reindexerSchedule,
+		SoftStopTimeout:      workerSoftStopTimeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("NewClient: %w", err)
@@ -411,13 +409,12 @@ func registerRealWorkers(workers *river.Workers, pool *pgxpool.Pool, deps Deps) 
 	}
 	river.AddWorker(workers, &EnqueueWorker{connectors: deps.Connectors, baseSyncInterval: baseSyncInterval})
 	river.AddWorker(workers, &DiscoverAWSOrgsWorker{orgs: deps.Connectors})
-	river.AddWorker(workers, &EnrichWorker{
+	registerEnrichmentWorkers(workers, pool, &EnrichWorker{
 		enrich: deps.Enrich, findings: newEnrichFindingFetcher(deps.Findings), suppress: deps.Suppress,
 		cache: deps.EnrichCache, maxAge: deps.EnrichMaxAge,
 		graph: deps.GraphContext, now: time.Now, notify: noticeDeliverer(deps.Notify),
 		carriers: deps.AlertCarriers,
-	})
-	river.AddWorker(workers, newEnrichSweepWorker(deps.Findings, deps.EnrichCache))
+	}, deps.Findings)
 	// metrics is not optional in practice: without it recordSweepPhase silently
 	// no-ops and the sweep-effectiveness signal — the whole point of which is that
 	// a sustained high scanned count with zero resolutions must be alertable
@@ -444,7 +441,7 @@ func registerRealWorkers(workers *river.Workers, pool *pgxpool.Pool, deps Deps) 
 		findings:      deps.ExposedFindings,
 		enrichCache:   deps.EnrichCacheInvalidator,
 		ladybug:       deps.LadybugSync,
-		topoBumper:    deps.TopologyBumper,
+		loadSet:       deps.LoadSet,
 		findingsList:  deps.Findings,
 		derivedAssets: deps.Assets,
 		ciAccess:      deps.CIAccessPending,
@@ -519,7 +516,7 @@ func NewScanClient(pool *pgxpool.Pool, deps ScanDeps, cfg PeriodicConfig) (*rive
 	// before PeriodicJobs, not between it and ReindexerSchedule: that pair
 	// stays textually adjacent on purpose —
 	// TestEveryQueueConsumingClientDisablesTheReindexer's mutation fixture
-	// matches the exact text "PeriodicJobs:      buildPeriodicJobs(cfg),\n\t\tReindexerSchedule: reindexerSchedule,\n"
+	// matches the exact text "PeriodicJobs:         buildPeriodicJobs(cfg),\n\t\tReindexerSchedule:    reindexerSchedule,\n"
 	// here and requires it unbroken to cover THIS client. NewClient is not a
 	// counter-example proving the adjacency unnecessary (even though
 	// NewClient's own Middleware sits between the same two field NAMES): its
@@ -537,13 +534,14 @@ func NewScanClient(pool *pgxpool.Pool, deps ScanDeps, cfg PeriodicConfig) (*rive
 		middleware = append(middleware, &obsMiddleware{m: deps.Metrics})
 	}
 	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Queues:            consumedQueues(rescueOnly), // one disk-volume job at a time
-		Workers:           workers,
-		ErrorHandler:      jobErrorLogger{},
-		Middleware:        middleware,
-		PeriodicJobs:      buildPeriodicJobs(cfg),
-		ReindexerSchedule: reindexerSchedule,
-		SoftStopTimeout:   scannerSoftStopTimeout,
+		RescueStuckJobsAfter: capacityRescueAfter,
+		Queues:               consumedQueues(rescueOnly), // one disk-volume job at a time
+		Workers:              workers,
+		ErrorHandler:         jobErrorLogger{},
+		Middleware:           middleware,
+		PeriodicJobs:         buildPeriodicJobs(cfg),
+		ReindexerSchedule:    reindexerSchedule,
+		SoftStopTimeout:      scannerSoftStopTimeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("NewScanClient: %w", err)

@@ -37,6 +37,8 @@ func (c *Collector) collectK8sManifests(ctx context.Context, baseURL, token stri
 			defer wg.Done()
 			defer func() {
 				if rec := recover(); rec != nil {
+					repositoryCache(ctx).markIncomplete()
+					repositoryCache(ctx).degrade(coverageUnknown, kindK8sWorkload)
 					log.FromContext(ctx).Error().Interface("panic", rec).Str("repo", r.FullName).Msg("k8s manifest scan panicked; skipped")
 				}
 			}()
@@ -49,9 +51,12 @@ func (c *Collector) collectK8sManifests(ctx context.Context, baseURL, token stri
 			}
 			files := make(map[string]string, len(paths))
 			for _, p := range paths {
-				if content, ok := c.manifestFile(ctx, baseURL, token, r, p); ok {
-					files[p] = content
+				content, ok := c.manifestFile(ctx, baseURL, token, r, p)
+				if !ok {
+					repositoryCache(ctx).degrade(coveragePartial, kindK8sWorkload)
+					continue
 				}
+				files[p] = content
 			}
 			decls := iac.ParseK8sManifests(files)
 			if len(decls) == 0 {
@@ -73,16 +78,20 @@ func (c *Collector) collectK8sManifests(ctx context.Context, baseURL, token stri
 // tree walk (iac.go), sharing successful source reads within a repository.
 func (c *Collector) listManifestPaths(ctx context.Context, baseURL, token string, r repo) []string {
 	tree, ok := c.repoTree(ctx, baseURL, token, r)
-	if !ok {
+	if !ok || tree.Tree == nil {
+		repositoryCache(ctx).degrade(coverageUnknown, kindK8sWorkload)
 		return nil
 	}
 	if tree.Truncated {
+		repositoryCache(ctx).degrade(coveragePartial, kindK8sWorkload)
 		log.FromContext(ctx).Warn().Str("repo", r.FullName).Msg("k8s manifest: repo tree truncated by GitHub — some YAML not scanned")
 	}
 
 	var paths []string
 	for _, e := range tree.Tree {
 		if len(paths) >= k8sManifestMaxFiles {
+			repositoryCache(ctx).markIncomplete()
+			repositoryCache(ctx).degrade(coveragePartial, kindK8sWorkload)
 			log.FromContext(ctx).Warn().Str("repo", r.FullName).Int("cap", k8sManifestMaxFiles).Msg("k8s manifest: file cap hit — remaining YAML not scanned")
 			break
 		}

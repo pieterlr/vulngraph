@@ -40,6 +40,8 @@ const loadViewSelect = `SELECT id,row.1 AS name,row.2 AS type,row.3 AS account_i
  FROM `
 const loadViewFilter = ` WHERE type IN (%s) AND ` + asset.EphemeralLivenessCond + `
  GROUP BY id)`
+const loadViewIDFilter = ` WHERE type IN (%s) AND id IN (%s) AND ` + asset.EphemeralLivenessCond + `
+ GROUP BY id)`
 const loadViewSource = loadViewSelect + `(` + correlationObservations + `)` + loadViewFilter
 const loadViewWithoutAnnotations = loadViewSelect + `assets` + loadViewFilter + ` LIMIT ?` + loadViewSettings
 
@@ -61,3 +63,62 @@ func loadStagedForTypesQuery(types []string) string {
 	}
 	return loadViewSelect + `assets` + loadViewFilter + loadViewSettings
 }
+
+// loadStagedForIDsQuery is loadStagedForTypesQuery narrowed to listed IDs.
+func loadStagedForIDsQuery(types []string) string {
+	source := `assets`
+	if slices.Contains(types, "declared_k8s_workload") {
+		source = `(` + correlationObservations + `)`
+	}
+	return loadViewSelect + source + loadViewIDFilter + loadViewSettings
+}
+
+// loadStagedReferencingQuery is loadStagedForTypesQuery narrowed to the rows a
+// reference condition selects. The condition applies to each asset's latest
+// row: applied to observations it would return an older one that still names
+// the context row as if it were current.
+func loadStagedReferencingQuery(types []string) string {
+	source := `assets`
+	if slices.Contains(types, "declared_k8s_workload") {
+		source = `(` + correlationObservations + `)`
+	}
+	return loadViewSelect + source + loadViewFilter + ` WHERE %s` + loadViewSettings
+}
+
+// Reference conditions read the projected metadata (row.8) the rule itself
+// decodes. Only where a value is valid UTF-8 of printable ASCII do trimBoth
+// and JSONExtractString provably agree with strings.TrimSpace and
+// encoding/json, so any other value selects its row. A row selected without
+// need costs its replay; a row missed would lose its edges.
+const stagedRefUnprovableKey = ` OR match(JSONExtractString(row.8, ?), '[^ -~]') OR NOT isValidUTF8(JSONExtractString(row.8, ?))`
+
+// stagedRefValueCond: the key holds one ID, compared whole as the rule does.
+const stagedRefValueCond = `(JSONExtractString(row.8, ?) IN (%s)` + stagedRefUnprovableKey + `)`
+
+// stagedRefListCond: the key holds IDs as splitValues reads them, split on
+// commas and trimmed. A whole element must equal the ID, never a substring.
+const stagedRefListCond = `(hasAny(arrayMap(v -> trimBoth(v), splitByChar(',', JSONExtractString(row.8, ?))), [%s])` + stagedRefUnprovableKey + `)`
+
+// stagedRefAccountCond compares the account of the latest row, which is the
+// account the snapshot groups the row under.
+const stagedRefAccountCond = `row.3 IN (%s)`
+
+// stagedRefPodServiceAccountCond rebuilds serviceAccountIDFor: the pod ID up
+// to its first "/pod/", then the trimmed namespace and service account name,
+// each "default" when empty.
+const stagedRefPodServiceAccountCond = `(position(id, '/pod/') > 1 AND concat(substring(id, 1, position(id, '/pod/') - 1),
+ '/namespace/', if(trimBoth(JSONExtractString(row.8, 'namespace')) = '', 'default', trimBoth(JSONExtractString(row.8, 'namespace'))),
+ '/serviceaccount/', if(trimBoth(JSONExtractString(row.8, 'service_account')) = '', 'default', trimBoth(JSONExtractString(row.8, 'service_account')))) IN (%s)
+ OR match(concat(JSONExtractString(row.8, 'namespace'), JSONExtractString(row.8, 'service_account')), '[^ -~]')
+ OR NOT isValidUTF8(concat(JSONExtractString(row.8, 'namespace'), JSONExtractString(row.8, 'service_account'))))`
+
+// selectDNSTargetIDs selects the assets any observation of which carries one
+// of the given dnsTargetKeys. It reads observations, not latest rows, so it
+// names an asset whose value has since changed as well; the rows are then
+// loaded by ID, where the latest one decides. A public_ip or domain that is
+// not printable ASCII selects its asset for the reason stagedRefUnprovableKey
+// gives.
+const selectDNSTargetIDs = `SELECT DISTINCT id FROM assets WHERE type IN (%[1]s) AND (
+ hasAny(arrayMap(v -> concat('ip:', trimBoth(v)), splitByChar(',', public_ip)), [%[2]s])
+ OR (domain != '' AND concat('domain:', lower(if(endsWith(domain, '.'), substring(domain, 1, length(domain) - 1), domain))) IN (%[2]s))
+ OR match(concat(public_ip, domain), '[^ -~]') OR NOT isValidUTF8(concat(public_ip, domain)))`

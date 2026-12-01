@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -122,7 +121,9 @@ type OwnershipEvidence struct {
 //     a team is what routing needs, and CODEOWNERS can only be reached through
 //     the defining repo, so it refines the IaC claim rather than competing with
 //     it; with no matching rule the repo itself is the owner ("repo:org/name")
-//  4. otherwise unowned (OwnerSourceNone)
+//  4. otherwise unowned (OwnerSourceNone) — including when several repos hold
+//     the strongest defined_in claim equally: the evidence then says so, and
+//     no repo is picked
 //
 // Pure: the caller fetches the evidence (Service.ResolveOwner).
 func ResolveOwnership(a Asset, ev OwnershipEvidence, tagKeys []string) Ownership {
@@ -137,9 +138,14 @@ func ResolveOwnership(a Asset, ev OwnershipEvidence, tagKeys []string) Ownership
 			}
 		}
 	}
-	e, ok := BestDefiningEdge(ev.DefinedIn)
-	if !ok {
+	e, repos := StrongestEdge(ev.DefinedIn, definingRepo)
+	if repos == 0 {
 		return Ownership{Source: OwnerSourceNone}
+	}
+	if repos > 1 {
+		// Several repos hold the claim equally: none of them is named the owner.
+		return Ownership{Source: OwnerSourceNone, Evidence: fmt.Sprintf(
+			"defined_in:ambiguous: %d repos at %s confidence", repos, edgeConfidence(e))}
 	}
 	conf := edgeConfidence(e)
 	if repo, found := ev.Repos[e.DstID]; found {
@@ -166,39 +172,15 @@ func ResolveOwnership(a Asset, ev OwnershipEvidence, tagKeys []string) Ownership
 
 // BestDefiningEdge picks the strongest defined_in claim: an identifier can
 // appear in more than one repo (a shared module and the root module calling
-// it), so a high-confidence declaration beats a referencing one. Ties break on
-// the repo id so the answer does not depend on ClickHouse read order.
+// it), so a high-confidence declaration beats a referencing one. It reports
+// false when no repo is named or when several hold the strongest claim
+// equally — a mention shared by three repos identifies none of them.
 func BestDefiningEdge(edges []Edge) (Edge, bool) {
-	cands := make([]Edge, 0, len(edges))
-	for _, e := range edges {
-		if e.DstID != "" {
-			cands = append(cands, e)
-		}
-	}
-	if len(cands) == 0 {
-		return Edge{}, false
-	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		ri, rj := confidenceRank(cands[i]), confidenceRank(cands[j])
-		if ri != rj {
-			return ri > rj
-		}
-		return cands[i].DstID < cands[j].DstID
-	})
-	return cands[0], true
+	e, repos := StrongestEdge(edges, definingRepo)
+	return e, repos == 1
 }
 
-func confidenceRank(e Edge) int {
-	switch e.Properties["confidence"] {
-	case OwnerConfidenceHigh:
-		return 3
-	case OwnerConfidenceMedium:
-		return 2
-	case OwnerConfidenceLow:
-		return 1
-	}
-	return 0
-}
+func definingRepo(e Edge) string { return e.DstID }
 
 // edgeConfidence reads the claim's confidence; an edge that does not say is
 // treated as low — it carries no evidence of being the declaring repo.

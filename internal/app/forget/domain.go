@@ -159,6 +159,16 @@ const (
 	// of two hours of latency on a mechanism whose current latency is infinite.
 	ConfirmWindow = 2 * time.Hour
 
+	// StampLag is how far a stored last_seen may trail the last sweep that
+	// observed the asset. A sync whose rows are unchanged leaves its write out
+	// for up to asset.RestampWriteInterval, so an asset seen live by such a
+	// sweep still carries the stamp of the write before it. Without this
+	// allowance, the first sweep that misses the asset would read that old
+	// stamp as hours of absence and confirm on a single observation. Must not
+	// be smaller than asset.RestampWriteInterval (pinned in jobs, the one
+	// package that sees both domains).
+	StampLag = 6 * time.Hour
+
 	// EnumerationShrinkFraction refuses a scope whose current enumerated count
 	// has fallen below this fraction of its own recent high-water. This is the
 	// test that CAN separate "10 instances were terminated" from "the
@@ -217,6 +227,13 @@ type Family struct {
 	// assets carry, so a scope's population can be selected exactly. When false
 	// the scope covers every region for its types (GCP's aggregatedList).
 	RegionScoped bool
+	// PerRepository says the scope prefix is one repository, so a connector
+	// declares thousands of these scopes. They license the sync worker's
+	// deletion reconciliation like any other audited scope, and are left out
+	// of what is kept per scope (forget_scope_state, the scope gauges): a
+	// repository's handful of rows is below MinScopePopulation, so every one
+	// of those records would be the same refusal.
+	PerRepository bool
 }
 
 // enforceableFamilies is the audited allow-list: a family here has had its
@@ -257,6 +274,15 @@ var enforceableFamilies = map[string]Family{
 	// Claimed only after every namespace and every pod page completed. The
 	// prefix is the cluster name, matching the stored pod's Region exactly.
 	"kubernetes:pods": {Types: []string{"k8s_pod"}, RegionScoped: true},
+	// One scope per repository: the prefix is the repository's full name,
+	// which the declared rows carry as Region. Claimed for a listed repository
+	// only when its coverage for that kind is complete (source_coverage on the
+	// github_repo asset), and for a repository that left a completely listed
+	// installation. An unread, truncated or capped repository claims nothing.
+	"github:declared-k8s":        {Types: []string{"declared_k8s_workload"}, RegionScoped: true, PerRepository: true},
+	"github:declared-tf":         {Types: []string{"declared_tf_resource"}, RegionScoped: true, PerRepository: true},
+	"github:declared-images":     {Types: []string{"declared_image_build"}, RegionScoped: true, PerRepository: true},
+	"github:declared-identities": {Types: []string{"declared_cloud_identity"}, RegionScoped: true, PerRepository: true},
 }
 
 // ScopeKey identifies one evaluated unit: a declared scope narrowed to one of
@@ -303,13 +329,17 @@ func ParseScope(key string) (Scope, bool) {
 	return s, true
 }
 
-// EnforceableTypes returns every asset type any enforceable family enumerates.
-// It is the type filter of the population read — the read must never look at a
-// type no audited scope can account for.
+// EnforceableTypes returns every asset type an enforceable family that is
+// recorded per scope enumerates. It is the type filter of the population read
+// — the read must never look at a type no audited scope can account for, and
+// PerRepository families are not evaluated from it.
 func EnforceableTypes() []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, f := range enforceableFamilies {
+		if f.PerRepository {
+			continue
+		}
 		for _, t := range f.Types {
 			if !seen[t] {
 				seen[t] = true
@@ -328,7 +358,8 @@ type Population struct {
 	Stored int
 	// Absent did not have last_seen refreshed by this enumeration.
 	Absent int
-	// Confirmed has been absent for longer than ConfirmWindow.
+	// Confirmed has been absent for longer than ConfirmWindow: its last_seen is
+	// older than ConfirmWindow plus StampLag.
 	Confirmed int
 }
 

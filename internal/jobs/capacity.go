@@ -2,32 +2,51 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
+	"github.com/vulngraph/vulngraph/internal/jobs/enrichwork"
 	"github.com/vulngraph/vulngraph/internal/obs"
 	"github.com/vulngraph/vulngraph/internal/worklimit"
 )
+
+// River's global rescue age is measured from the database fetch. Long-running
+// kinds report their own larger rescue window and enforce execution time in Work.
+const capacityRescueAfter = time.Hour
+const longJobAdmissionSlack = 5 * time.Minute
+
+var capacityJobKinds = rescueRegistrations()
 
 // Admission precedes Work, including Collect and whole-Result allocation. The
 // graph owns admission at its service entrypoints so boot/recovery cannot bypass
 // it, and a River wrapper cannot acquire a second permit around the same build.
 type capacityMiddleware struct {
 	river.MiddlewareDefaults
-	controller *worklimit.Controller
+	controller  *worklimit.Controller
+	rescueAfter time.Duration
+	kinds       map[string]rescueRegistration
+}
+
+func newCapacityMiddleware(controller *worklimit.Controller) *capacityMiddleware {
+	return &capacityMiddleware{controller: controller, rescueAfter: capacityRescueAfter, kinds: capacityJobKinds}
 }
 
 // WorkerMiddleware is shared by the production client and integrated replays.
 // Admission is outermost so waiting jobs do not enter collectors or stamp success.
-func WorkerMiddleware(controller *worklimit.Controller, metrics *obs.Metrics) []rivertype.Middleware {
+func WorkerMiddleware(controller *worklimit.Controller, metrics *obs.Metrics, pending ...*enrichwork.Repo) []rivertype.Middleware {
 	var middleware []rivertype.Middleware
 	if controller != nil {
-		middleware = append(middleware, &capacityMiddleware{controller: controller})
+		middleware = append(middleware, newCapacityMiddleware(controller))
 	}
 	if metrics != nil {
 		middleware = append(middleware, &obsMiddleware{m: metrics})
+	}
+	if len(pending) > 0 && pending[0] != nil {
+		middleware = append(middleware, &enrichwork.Middleware{Repo: pending[0]})
 	}
 	return middleware
 }
@@ -36,7 +55,21 @@ func (m *capacityMiddleware) Work(ctx context.Context, job *rivertype.JobRow, in
 	class, managed := capacityClass(job.Kind)
 	var err error
 	if managed {
-		err = m.controller.Run(ctx, class, inner)
+		var latestStart time.Time
+		if job.AttemptedAt != nil {
+			registration := m.kinds[job.Kind]
+			execution := registration.executionTimeout
+			if execution == 0 {
+				execution = river.JobTimeoutDefault
+			}
+			horizon := max(m.rescueAfter, registration.timeout)
+			rescueDeadline := job.AttemptedAt.Add(horizon - min(time.Minute, horizon/10))
+			latestStart = rescueDeadline.Add(-execution)
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, rescueDeadline)
+			defer cancel()
+		}
+		err = m.controller.RunKeyedBefore(ctx, class, latestStart, heldKey(job), inner)
 	} else {
 		err = inner(ctx)
 	}
@@ -46,6 +79,21 @@ func (m *capacityMiddleware) Work(ctx context.Context, job *rivertype.JobRow, in
 		return river.JobSnooze(worklimit.RetryAfter)
 	}
 	return err
+}
+
+// heldKey names the work whose memory use repeats between executions: one
+// connector's sync holds about what it held last time. Everything else is
+// unkeyed and limited by count alone. Arguments that do not parse are unkeyed
+// too; the worker itself reports them.
+func heldKey(job *rivertype.JobRow) string {
+	if job.Kind != (SyncConnectorArgs{}).Kind() {
+		return ""
+	}
+	var args SyncConnectorArgs
+	if err := json.Unmarshal(job.EncodedArgs, &args); err != nil {
+		return ""
+	}
+	return args.ConnectorID
 }
 
 func capacityClass(kind string) (worklimit.Class, bool) {

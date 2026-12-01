@@ -81,12 +81,79 @@ func resolveBucketAccount(ctx context.Context, resolver bucketAccountResolver, b
 // GetObject failure (AccessDenied, missing object, oversize), or a panic just
 // skips that repo — never sets Partial.
 func (c *Collector) collectTFState(ctx context.Context, baseURL, token string, repos []repo, obj tfStateReader, bucketAcct bucketAccountResolver, conn connByAccount, stateAccountID string) ([]asset.Asset, []finding.Finding) {
-	logger := log.FromContext(ctx)
-	if obj == nil || conn == nil {
-		return nil, nil
+	assets, findings, _ := tfStateFromInputs(ctx, repos, func(r repo) tfStateInputs {
+		return parseTFStateInputs(c.tfStateFiles(ctx, baseURL, token, r))
+	}, obj, bucketAcct, conn, stateAccountID)
+	return assets, findings
+}
+
+// tfStateInputs is everything TF-state ingest takes from a repository's .tf
+// files: the resource addresses they declare and the S3 backends they name.
+// The state objects themselves are read from S3 on every sync, because a
+// `terraform apply` changes them without changing the repository.
+type tfStateInputs struct {
+	HasFiles bool
+	Declared []string
+	Backends []iac.S3Backend
+}
+
+// parseTFStateInputs returns sorted, de-duplicated inputs so the result does
+// not depend on map iteration order.
+func parseTFStateInputs(files map[string]string) tfStateInputs {
+	in := tfStateInputs{HasFiles: len(files) > 0}
+	declared := map[string]bool{}
+	seenBackend := map[string]bool{}
+	for _, content := range files {
+		b := []byte(content)
+		for _, addr := range iac.ParseTFResourceAddresses(b) {
+			if !declared[addr] {
+				declared[addr] = true
+				in.Declared = append(in.Declared, addr)
+			}
+		}
+		for _, be := range iac.ParseTFBackend(b) {
+			k := be.Bucket + "/" + be.Key
+			if seenBackend[k] {
+				continue
+			}
+			seenBackend[k] = true
+			in.Backends = append(in.Backends, be)
+		}
 	}
-	if bucketAcct == nil && stateAccountID == "" {
-		return nil, nil
+	sort.Strings(in.Declared)
+	// EVERY root module has its own backend and its own state file, so a
+	// monorepo has many: an IAM-config repo may carry one state.tf per team
+	// directory, and an infra repo one backend.tf per environment. Reading
+	// only the first one found would leave nearly all of them invisible,
+	// and WHICH one survived would depend on GitHub's file ordering.
+	// Sorted so the per-repo bound truncates deterministically.
+	sort.Slice(in.Backends, func(i, j int) bool {
+		if in.Backends[i].Bucket != in.Backends[j].Bucket {
+			return in.Backends[i].Bucket < in.Backends[j].Bucket
+		}
+		return in.Backends[i].Key < in.Backends[j].Key
+	})
+	return in
+}
+
+// tfStateEnabled reports whether TF-state ingest is wired at all.
+func tfStateEnabled(obj tfStateReader, bucketAcct bucketAccountResolver, conn connByAccount, stateAccountID string) bool {
+	return obj != nil && conn != nil && (bucketAcct != nil || stateAccountID != "")
+}
+
+// tfStateFromInputs is collectTFState with each repository's inputs supplied
+// by the caller, which either parses them from freshly fetched .tf files or
+// takes them from the stored derivation of an unchanged tree.
+//
+// The map is each repository's state coverage: complete only when every
+// backend it names was read and parsed, so the rows returned are all its state
+// holds. A repository with no entry was not read at all (ingest unwired,
+// archived, or a panic), which is unknown.
+func tfStateFromInputs(ctx context.Context, repos []repo, inputs func(repo) tfStateInputs, obj tfStateReader, bucketAcct bucketAccountResolver, conn connByAccount, stateAccountID string) ([]asset.Asset, []finding.Finding, map[string]string) {
+	logger := log.FromContext(ctx)
+	coverage := map[string]string{}
+	if !tfStateEnabled(obj, bucketAcct, conn, stateAccountID) {
+		return nil, nil, coverage
 	}
 
 	sem := make(chan struct{}, tfStateConcurrency)
@@ -106,59 +173,50 @@ func (c *Collector) collectTFState(ctx context.Context, baseURL, token string, r
 			defer wg.Done()
 			defer func() {
 				if rec := recover(); rec != nil {
+					repositoryCache(ctx).markIncomplete()
 					logger.Error().Interface("panic", rec).Str("repo", r.FullName).Msg("tfstate ingest panicked; skipped")
 				}
 			}()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			files := c.tfStateFiles(ctx, baseURL, token, r)
-			if len(files) == 0 {
+			in := inputs(r)
+			unread := 0
+			setCoverage := func(v string) {
+				mu.Lock()
+				coverage[r.FullName] = v
+				mu.Unlock()
+			}
+			if !in.HasFiles {
+				setCoverage(coverageComplete)
 				return
 			}
-
-			declared := map[string]struct{}{}
-			var backends []iac.S3Backend
-			seenBackend := map[string]bool{}
-			for _, content := range files {
-				b := []byte(content)
-				for _, addr := range iac.ParseTFResourceAddresses(b) {
-					declared[addr] = struct{}{}
-				}
-				for _, be := range iac.ParseTFBackend(b) {
-					k := be.Bucket + "/" + be.Key
-					if seenBackend[k] {
-						continue
-					}
-					seenBackend[k] = true
-					backends = append(backends, be)
-				}
-			}
+			backends := in.Backends
 			if len(backends) == 0 {
 				mu.Lock()
 				noBackend++
+				coverage[r.FullName] = coverageComplete
+				if len(in.Declared) > 0 {
+					// Resources with no S3 backend this ingest can read:
+					// their state is somewhere else, not empty.
+					coverage[r.FullName] = coverageUnknown
+				}
 				mu.Unlock()
 				return
 			}
-			if len(declared) == 0 {
+			if len(in.Declared) == 0 {
+				setCoverage(coverageComplete)
 				return
 			}
-			// EVERY root module has its own backend and its own state file, so a
-			// monorepo has many: an IAM-config repo may carry one state.tf per team
-			// directory, and an infra repo one backend.tf per environment. Reading
-			// only the first one found would leave nearly all of them invisible,
-			// and WHICH one survived would depend on GitHub's file ordering.
-			// Sorted so the bound below truncates deterministically.
-			sort.Slice(backends, func(i, j int) bool {
-				if backends[i].Bucket != backends[j].Bucket {
-					return backends[i].Bucket < backends[j].Bucket
-				}
-				return backends[i].Key < backends[j].Key
-			})
+			declared := make(map[string]struct{}, len(in.Declared))
+			for _, addr := range in.Declared {
+				declared[addr] = struct{}{}
+			}
 			if len(backends) > maxTFBackendsPerRepo {
 				logger.Warn().Str("repo", r.FullName).Int("backends", len(backends)).
 					Int("cap", maxTFBackendsPerRepo).Int("skipped", len(backends)-maxTFBackendsPerRepo).
 					Msg("tfstate: repo declares more backends than the per-repo cap; remainder not read")
+				unread += len(backends) - maxTFBackendsPerRepo
 				backends = backends[:maxTFBackendsPerRepo]
 			}
 
@@ -170,20 +228,24 @@ func (c *Collector) collectTFState(ctx context.Context, baseURL, token string, r
 					noAccount++
 					mu.Unlock()
 					logger.Debug().Str("repo", r.FullName).Str("bucket", backend.Bucket).Msg("tfstate: no account resolved for bucket; skipping backend")
+					unread++
 					continue
 				}
 				connectorID, ok, err := conn(ctx, accountID)
 				if err != nil {
 					logger.Warn().Err(err).Str("account_id", accountID).Str("repo", r.FullName).Msg("tfstate: resolving connector for bucket account failed; skipping backend")
+					unread++
 					continue
 				}
 				if !ok {
 					logger.Warn().Str("account_id", accountID).Str("repo", r.FullName).Msg("tfstate: no enabled connector monitors the bucket's account; skipping backend")
+					unread++
 					continue
 				}
 
 				state, err := obj.GetObject(ctx, connectorID, backend.Bucket, backend.Key)
 				if err != nil {
+					unread++
 					mu.Lock()
 					readFailed++
 					mu.Unlock()
@@ -201,6 +263,7 @@ func (c *Collector) collectTFState(ctx context.Context, baseURL, token string, r
 				// even though the address was read from a sibling directory's file.
 				resources, err := iac.ParseTFState(state)
 				if err != nil {
+					unread++
 					mu.Lock()
 					parseFailed++
 					mu.Unlock()
@@ -210,9 +273,18 @@ func (c *Collector) collectTFState(ctx context.Context, baseURL, token string, r
 				}
 				for _, res := range resources {
 					if _, ok := declared[res.Address]; ok {
+						res.State = backend.Bucket + "/" + backend.Key
 						kept = append(kept, res)
 					}
 				}
+			}
+			switch {
+			case unread == 0:
+				setCoverage(coverageComplete)
+			case unread < len(in.Backends):
+				setCoverage(coveragePartial)
+			default:
+				setCoverage(coverageUnknown)
 			}
 			if len(kept) == 0 {
 				return
@@ -229,7 +301,7 @@ func (c *Collector) collectTFState(ctx context.Context, baseURL, token string, r
 		logger.Info().Int("no_backend", noBackend).Int("no_account", noAccount).Int("read_failed", readFailed).
 			Int("parse_failed", parseFailed).Msg("tfstate ingest: coverage summary")
 	}
-	return all, findings
+	return all, findings, coverage
 }
 
 // unreadableTFStateFinding classifies a GetObject failure and, when it is
