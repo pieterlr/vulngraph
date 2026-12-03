@@ -192,6 +192,7 @@ func TestPipelineSoak(t *testing.T) {
 		r.Reads = reads.report()
 		r.ReadError = reads.firstError
 	}()
+	var interrupted []int64
 	start := time.Now()
 	for revision := 0; revision < 3 || time.Since(start) < time.Duration(seconds)*time.Second; revision++ {
 		waveStart := time.Now()
@@ -216,9 +217,8 @@ func TestPipelineSoak(t *testing.T) {
 			err = client.StopAndCancel(stopCtx)
 			stop()
 			require.NoError(t, err)
-			var pending int
-			require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM river_job WHERE kind='sync_connector' AND state!='completed'").Scan(&pending))
-			require.Positive(t, pending, "cancelled in-flight work must remain durable")
+			require.NoError(t, pool.QueryRow(ctx, "SELECT COALESCE(array_agg(id), '{}') FROM river_job WHERE kind='sync_connector' AND state!='completed'").Scan(&interrupted))
+			require.NotEmpty(t, interrupted, "cancelled in-flight work must remain durable")
 			client = newClient()
 			require.NoError(t, client.Start(riverCtx))
 		}
@@ -250,7 +250,7 @@ func TestPipelineSoak(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT COALESCE(sum(attempt+COALESCE((metadata->>'snoozes')::int,0)),0) FROM river_job WHERE kind='enrich_sweep' AND args->>'backfill_only'='true'`).Scan(&r.BackfillTicks))
 	stopReads()
 	require.NoError(t, readers.Wait())
-	r.BlastFailures = blast.failures.Load()
+	r.BlastFailures, r.BlastOutside = blast.failures.Load(), blast.outside.Load()
 	require.Zero(t, r.BlastFailures, "a faster fallback after failed blast queries is not a throughput improvement")
 	require.NoError(t, ch.Exec(plainCtx, "SYSTEM FLUSH LOGS"))
 	require.NoError(t, ch.Select(plainCtx, func(rows driver.Rows) error {
@@ -283,7 +283,12 @@ func TestPipelineSoak(t *testing.T) {
 	r.VerifiedAssets, r.VerifiedEdges = len(assets), len(edges)
 	verifySoakEnrichment(t, ctx, pool, ch, findings, observed, r)
 	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM river_job WHERE attempt>1 AND state='completed'").Scan(&r.Retried))
-	require.GreaterOrEqual(t, r.Retried, 2, "transient failure and interrupted work must both recover")
+	require.GreaterOrEqual(t, r.Retried, 1, "the transient failure must be retried to completion")
+	// River returns a job cancelled by a stopping client to available with its
+	// attempt count restored, so the retry count above does not include it.
+	var unrecovered int
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM river_job WHERE id = ANY($1) AND state!='completed'", interrupted).Scan(&unrecovered))
+	require.Zero(t, unrecovered, "work interrupted by the restart must complete afterwards")
 	rows, err := pool.Query(ctx, "SELECT kind,count(*) FROM river_job WHERE state!='completed' GROUP BY kind")
 	require.NoError(t, err)
 	for rows.Next() {
