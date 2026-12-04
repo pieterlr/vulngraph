@@ -1924,6 +1924,7 @@
       "status": "unmeasured",
       "entries": [
         "module:internal/collect/collect.go",
+        "module:internal/collect/kubernetes_identity.go",
         "module:internal/collect/image.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
@@ -3888,6 +3889,7 @@
         "module:internal/app/respond/pattern_verdict.go",
         "module:internal/app/respond/refine_handler.go",
         "module:internal/app/respond/repo.go",
+        "module:internal/app/respond/repository_lineage.go",
         "module:internal/app/respond/service.go",
         "module:internal/app/respond/webhook.go",
         "module:internal/jobs/adjudicate.go",
@@ -3911,6 +3913,7 @@
         "job:refresh_osv_malfeed",
         "module:internal/intel/osv/cvss.go",
         "module:internal/intel/osv/distro.go",
+        "module:internal/intel/osv/fixed_version.go",
         "module:internal/intel/osv/fixture_integration.go",
         "module:internal/intel/osv/hits.go",
         "module:internal/intel/osv/malfeed.go",
@@ -4042,6 +4045,7 @@
         "module:internal/app/correlate/shared_sg.go",
         "module:internal/app/correlate/staged_config.go",
         "module:internal/app/correlate/tf_ownership.go",
+        "module:internal/app/correlate/withdrawals.go",
         "module:internal/jobs/correlate.go",
         "module:internal/jobs/correlate_coalescer.go",
         "module:internal/jobs/loadset_keys.go"
@@ -4833,7 +4837,7 @@
         "worker:EnrichChangesWorker",
         "worker:enrichwork.NewWorker"
       ],
-      "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
+      "next_action": "Measure warm drift-page peer lookups, dense resource change-batch writes, and persisted sibling score freshness under concurrent ingestion on the required profiles and native architectures."
     },
     {
       "id": "ingest.routing",
@@ -5575,6 +5579,7 @@
         "module:internal/app/asset/repo_blast.go",
         "module:internal/app/asset/repo_blast_accounts.go",
         "module:internal/app/asset/repo_derivations.go",
+        "module:internal/app/asset/repo_exposure.go",
         "module:internal/app/asset/repo_image_base.go",
         "module:internal/app/asset/repo_lineage.go",
         "module:internal/app/asset/repo_observation.go",
@@ -5591,6 +5596,7 @@
         "module:internal/app/asset/service_blast.go",
         "module:internal/app/asset/service_derivations.go",
         "module:internal/app/asset/service_edge_liveness.go",
+        "module:internal/app/asset/service_exposure.go",
         "module:internal/app/asset/service_lineage.go",
         "module:internal/app/asset/service_loadset.go",
         "module:internal/app/asset/service_observation.go",
@@ -5928,6 +5934,8 @@
         "migration:migrations/postgres/00014_declared_row_repository_scope.sql",
         "migration:migrations/postgres/00015_load_set_marker.sql",
         "migration:migrations/postgres/00016_load_set_written_at.sql",
+        "migration:migrations/postgres/00017_kubernetes_inventory_scopes.sql",
+        "migration:migrations/postgres/00018_quarantined_pod_candidates.sql",
         "module:internal/migrate/migrate.go",
         "module:internal/migrate/scanner.go",
         "module:internal/migrate/status.go"
@@ -6050,10 +6058,12 @@
         "module:internal/app/connector/handler_org.go",
         "module:internal/app/connector/repo.go",
         "module:internal/app/connector/repo_deletion_candidates.go",
+        "module:internal/app/connector/repo_kubernetes.go",
         "module:internal/app/connector/repo_org_batch.go",
         "module:internal/app/connector/repo_retirement.go",
         "module:internal/app/connector/service.go",
         "module:internal/app/connector/service_deletion_candidates.go",
+        "module:internal/app/connector/service_kubernetes.go",
         "module:internal/app/connector/service_diskscan.go",
         "module:internal/app/connector/service_org.go",
         "module:internal/app/connector/service_retirement.go"

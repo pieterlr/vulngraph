@@ -5,11 +5,14 @@ package enrich
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/vulngraph/vulngraph/internal/app/finding"
+	"github.com/vulngraph/vulngraph/internal/db"
 )
 
 // Exercise the same source registration used by the worker through finding
@@ -30,7 +33,9 @@ func TestPeerScoringPublishesOpenEvidenceAcrossGraphModes(t *testing.T) {
 	self := row("self", "ciem_privesc", "tech-a")
 	duplicate := row("dup", "ciem_privesc", "tech-a")
 	other := row("other", "ciem_privesc", "tech-b")
-	exposed := row("exposure", "exposure", "public-bucket")
+	exposed := row("exposure", "exposure", "aws-s3-public-bucket")
+	exposed.Severity = finding.SeverityHigh
+	exposed.Source = "cspm"
 	rows := []finding.Finding{dns, threat, self, duplicate, other, exposed}
 	for i := range 215 {
 		f := row(fmt.Sprint("noise", i), "hygiene", "unrelated")
@@ -38,7 +43,7 @@ func TestPeerScoringPublishesOpenEvidenceAcrossGraphModes(t *testing.T) {
 		rows = append(rows, f)
 	}
 	require.NoError(t, findings.RecordObserved(ctx, rows))
-	check := func(t *testing.T, reach ReachProvider, corroborated bool, points int) {
+	check := func(t *testing.T, reach ReachProvider, corroborated bool, points int, wantExposure bool) {
 		t.Helper()
 		s := NewService(findings, signals, []Source{BaseSeverity{}}, WithPeerScoring(signals, reach))
 		read := s.readPeers
@@ -48,7 +53,10 @@ func TestPeerScoringPublishesOpenEvidenceAcrossGraphModes(t *testing.T) {
 			require.Equal(t, []string{prefix}, ids)
 			return read(ctx, ids)
 		}
-		scores, err := s.EnrichBatch(ctx, []finding.Finding{dns, self})
+		rows := []finding.Finding{dns, self}
+		scorer, inputs := s.PreparePeerScoring(ctx, rows)
+		require.Len(t, inputs, 2)
+		scores, err := scorer.EnrichBatch(ctx, rows)
 		require.NoError(t, err)
 		require.Equal(t, 1, reads)
 		for i, target := range []finding.Finding{dns, self} {
@@ -62,6 +70,8 @@ func TestPeerScoringPublishesOpenEvidenceAcrossGraphModes(t *testing.T) {
 			for _, factor := range factors {
 				bySource[factor.Source] = factor
 			}
+			_, hasExposure := bySource[sourceToxicCombo]
+			require.Equal(t, wantExposure, hasExposure)
 			if i == 0 {
 				if corroborated {
 					require.Equal(t, ThresholdHigh, bySource[sourceThreatFloor].Floor)
@@ -81,7 +91,7 @@ func TestPeerScoringPublishesOpenEvidenceAcrossGraphModes(t *testing.T) {
 	}{
 		{"ready", fakeReach{hops: 3, ok: true}}, {"busy", fakeReach{err: fmt.Errorf("busy")}}, {"disabled", nil},
 	} {
-		t.Run(mode.name, func(t *testing.T) { check(t, mode.reach, true, 14) })
+		t.Run(mode.name, func(t *testing.T) { check(t, mode.reach, true, 14, true) })
 	}
 	// Keep the corroborator open on a different resource. Its previous version
 	// on this host must not corroborate. A resolved duplicate no longer counts.
@@ -89,9 +99,40 @@ func TestPeerScoringPublishesOpenEvidenceAcrossGraphModes(t *testing.T) {
 	threat.Source = "gcp_scc" // another physical (source,id) key retains the prior host row
 	require.NoError(t, findings.RecordObserved(ctx, []finding.Finding{threat}))
 	require.NoError(t, findings.Resolve(ctx, []finding.Finding{duplicate, other}, finding.ReasonFixed))
-	check(t, nil, false, 0)
+	exposed.Severity = finding.SeverityLow // same check now records only a missing guardrail
+	require.NoError(t, findings.RecordObserved(ctx, []finding.Finding{exposed}))
+	check(t, nil, false, 0, false)
 	threat.ResourceID = prefix
 	threat.Source = "aws_guardduty"
 	require.NoError(t, findings.RecordObserved(ctx, []finding.Finding{threat, other}))
-	check(t, nil, true, 8)
+	check(t, nil, true, 8, false)
+}
+
+func TestStoredGKEPeerNeedsObservedAllowlist(t *testing.T) {
+	url := os.Getenv("TEST_CLICKHOUSE_URL")
+	if url == "" {
+		url = chDSN
+	}
+	ctx := t.Context()
+	ch, err := db.NewCH(ctx, url, 2)
+	require.NoError(t, err)
+	defer ch.Close()
+	prefix := "gke-peer-" + uuid.NewString()
+	defer func() {
+		require.NoError(t, ch.Exec(context.Background(), "ALTER TABLE findings DELETE WHERE id=? SETTINGS mutations_sync=1", prefix))
+	}()
+	repo := finding.NewCHRepo(ch)
+	signals := NewSignalCHRepo(ch)
+	f := finding.Finding{ID: prefix, ResourceID: prefix, CheckID: "gcp-gke-public-endpoint", Type: "exposure", Source: "cspm", Severity: finding.SeverityHigh, DetectedAt: time.Now()}
+	for _, verified := range []bool{false, true, false} {
+		f.Metadata = nil
+		if verified {
+			f.Metadata = map[string]string{finding.GKEOpenEndpointKey: "true"}
+		}
+		require.NoError(t, repo.Upsert(ctx, []finding.Finding{f}))
+		peers, err := signals.openPeers(ctx, []string{prefix})
+		require.NoError(t, err)
+		require.Contains(t, peers, prefix)
+		require.Equal(t, verified, peers[prefix].exposure)
+	}
 }

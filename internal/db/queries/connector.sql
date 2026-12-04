@@ -81,7 +81,18 @@ WHERE NOT EXISTS (
     WHERE owner.asset_id = candidate.asset_id AND owner.connector_id::text <> @connector_id
 )
 ON CONFLICT (asset_id) DO UPDATE
-    SET connector_id = EXCLUDED.connector_id, deleted_at = EXCLUDED.deleted_at, retired_at = NULL
+    SET connector_id = EXCLUDED.connector_id, deleted_at = EXCLUDED.deleted_at, retired_at = NULL, kubernetes_scope_unverified = false
+-- Recheck authority when replacing an old proof: the ordinary difference
+-- owns an asset hash, whereas hashless recovery requires the same live owner.
+WHERE NOT asset_deletions.kubernetes_scope_unverified OR EXISTS (
+    SELECT 1 FROM connector_asset_hashes h
+    WHERE h.asset_id = EXCLUDED.asset_id AND h.connector_id::text = EXCLUDED.connector_id
+) OR (asset_deletions.connector_id = EXCLUDED.connector_id AND EXISTS (
+    SELECT 1 FROM kubernetes_inventory_scopes k
+    WHERE k.connector_id::text = EXCLUDED.connector_id AND k.kube_system_uid <> ''
+      AND starts_with(EXCLUDED.asset_id, k.scope || '/pod/')
+      AND substring(EXCLUDED.asset_id FROM length(k.scope) + 6) ~ '^[^/]+/[^/]+$'
+))
 RETURNING asset_id;
 
 -- name: PruneAssetDeletions :execrows
@@ -91,7 +102,7 @@ DELETE FROM asset_deletions WHERE deleted_at < @cutoff;
 
 -- name: GetAssetDeletions :many
 SELECT d.asset_id, d.deleted_at FROM asset_deletions AS d
-WHERE d.asset_id = ANY(@asset_ids::text[])
+WHERE NOT d.kubernetes_scope_unverified AND d.asset_id = ANY(@asset_ids::text[])
 AND NOT EXISTS (
     SELECT 1 FROM connector_asset_hashes AS owner
     WHERE owner.asset_id = d.asset_id AND owner.connector_id::text <> d.connector_id
@@ -99,7 +110,7 @@ AND NOT EXISTS (
 
 -- name: PendingAssetRetirements :many
 SELECT d.asset_id, d.deleted_at FROM asset_deletions AS d
-WHERE d.retired_at IS NULL
+WHERE d.retired_at IS NULL AND NOT d.kubernetes_scope_unverified
 AND NOT EXISTS (
     SELECT 1 FROM connector_asset_hashes AS owner WHERE owner.asset_id = d.asset_id
 )
@@ -197,3 +208,38 @@ ON CONFLICT (org_connector_id, account_id) DO UPDATE SET
 UPDATE connectors SET enabled = false, updated_at = now()
 WHERE id IN (SELECT child_connector_id FROM aws_org_accounts
              WHERE org_connector_id = $1 AND child_connector_id IS NOT NULL);
+
+-- name: UnclaimedKubernetesConnectors :many
+SELECT c.id, c.config_enc FROM connectors c
+WHERE c.type = 'kubernetes' AND NOT EXISTS (
+    SELECT 1 FROM kubernetes_inventory_scopes k WHERE k.connector_id = c.id
+);
+
+-- name: KubernetesScopeOwner :one
+SELECT COALESCE(connector_id::text, '')::text AS owner FROM kubernetes_inventory_scopes WHERE scope = $1;
+
+-- name: ReserveKubernetesScope :execrows
+INSERT INTO kubernetes_inventory_scopes(scope, connector_id, legacy_unverified)
+SELECT @scope::text, c.id, @legacy_unverified::boolean FROM connectors c WHERE c.id = @connector_id AND c.type = 'kubernetes'
+ON CONFLICT(scope) DO UPDATE SET connector_id = EXCLUDED.connector_id
+WHERE kubernetes_inventory_scopes.connector_id = EXCLUDED.connector_id
+OR (kubernetes_inventory_scopes.connector_id IS NULL AND
+    (kubernetes_inventory_scopes.kube_system_uid <> '' OR NOT kubernetes_inventory_scopes.legacy_unverified));
+
+-- name: VerifyKubernetesCluster :execrows
+UPDATE kubernetes_inventory_scopes SET kube_system_uid = @uid
+WHERE scope = @scope AND connector_id = @connector_id::uuid
+AND (kube_system_uid = '' OR kube_system_uid = @uid);
+
+-- name: HasKubernetesInventoryScope :one
+SELECT EXISTS(SELECT 1 FROM kubernetes_inventory_scopes WHERE connector_id = @connector_id::uuid);
+
+-- name: QuarantinedKubernetesPods :many
+-- The original connector must still own the verified scope. Treat its prefix
+-- literally (cluster names can contain slashes or LIKE metacharacters).
+SELECT d.asset_id FROM kubernetes_inventory_scopes k
+JOIN asset_deletions d ON d.connector_id = k.connector_id::text
+WHERE k.connector_id = @connector_id::uuid AND k.scope = @scope AND k.kube_system_uid <> ''
+  AND d.retired_at IS NULL AND d.kubernetes_scope_unverified
+  AND starts_with(d.asset_id, k.scope || '/pod/')
+  AND substring(d.asset_id FROM length(k.scope) + 6) ~ '^[^/]+/[^/]+$';

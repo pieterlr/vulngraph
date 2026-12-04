@@ -77,6 +77,25 @@ func (r InternetReachability) DemotionEvents(g Graph) iter.Seq[Demotion] {
 	return func(yield func(Demotion) bool) { r.visit(g, func(asset.Edge) bool { return true }, yield) }
 }
 
+// Withdrawals names the assets this view shows without public access: those a
+// collector graded public_access=none, and those demoted on counter-evidence.
+// A missing or unknown grade is not listed. An asset this rule also exposes
+// through another path is the caller's to exclude.
+func (r InternetReachability) Withdrawals(g Graph) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for id, a := range g.assetsByID {
+			if a.Metadata["public_access"] == asset.PublicAccessNone && !yield(id) {
+				return
+			}
+		}
+		for d := range r.DemotionEvents(g) {
+			if !yield(d.AssetID) {
+				return
+			}
+		}
+	}
+}
+
 func (InternetReachability) visit(g Graph, emitEdge func(asset.Edge) bool, emitDemotion func(Demotion) bool) {
 
 	// AWS EC2: each address family is its own entry point. A public IPv4
@@ -132,7 +151,11 @@ func (InternetReachability) visit(g Graph, emitEdge func(asset.Edge) bool, emitD
 	// Managed services with public=true are intrinsically internet-reachable —
 	// no SG/firewall hop to evaluate.
 	for _, a := range g.PublicManaged() {
-		if !emitEdge(exposureEdge(a, "managed_public", managedTier(a), nil)) {
+		tier := asset.ExposureEdgeTier(a.Metadata)
+		if tier == asset.PublicAccessNone {
+			continue
+		}
+		if !emitEdge(exposureEdge(a, "managed_public", tier, nil)) {
 			return
 		}
 	}
@@ -140,7 +163,7 @@ func (InternetReachability) visit(g Graph, emitEdge func(asset.Edge) bool, emitD
 	// A publicly-accessible RDS instance is network-reachable from the internet
 	// but never unauthenticated — always the possible tier, by definition, which
 	// is why this reads asset.PublicAccessPossible directly rather than through
-	// managedTier (whose untiered default is Confirmed, correct for other types,
+	// ExposureEdgeTier (whose untiered default is Confirmed, correct for other types,
 	// wrong here).
 	//
 	// A publicly-accessible instance whose every subnet is observed private
@@ -307,7 +330,7 @@ func routeBasis(a asset.Asset, viaIPv6 bool) (basis string, private bool) {
 // public IP — passes confirmed: an observed open path at the layers read (AWS
 // network ACLs and GCP firewall policies are not), with nothing left to verify.
 // Possible also covers incomplete route, interface, destination and rule-list
-// evidence. Other configuration candidates include managedTier(), a publicly accessible RDS instance, an Azure NIC
+// evidence. Other configuration candidates include a public managed service, a publicly accessible RDS instance, an Azure NIC
 // whose NSG or public IP SKU was not read, and a LoadBalancer Service limited
 // by source ranges or on an unstated scheme (k8sServiceTier).
 //
@@ -330,17 +353,6 @@ func exposureEdge(a asset.Asset, via, tier string, extra map[string]string) asse
 		EdgeType:   EdgeExposedToInternet,
 		Properties: props,
 	}
-}
-
-// managedTier grades a managed service's exposure from the collector's own
-// `public_access` key. An absent grade is confirmed: the key postdates the
-// `public` flag, so treating "ungraded" as possible would silently move every
-// pre-tier collector's entry points one hop away from the internet.
-func managedTier(a asset.Asset) string {
-	if a.Metadata["public_access"] == asset.PublicAccessPossible {
-		return asset.PublicAccessPossible
-	}
-	return asset.PublicAccessConfirmed
 }
 
 // parsePriority parses a GCP firewall priority from its string metadata value.

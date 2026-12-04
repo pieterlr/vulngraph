@@ -34,6 +34,8 @@ type cloudRunService struct {
 	Region              string
 	URL                 string
 	PublicNet           bool     // ingress allows all (internet), not internal-only
+	InvokerIAMDisabled  bool     // the service admits requests without the Cloud Run Invoker IAM check
+	IAPEnabled          bool     // service-level IAP authenticates all ingress paths
 	ServiceAccountEmail string   // IAM SA the containers run as — becomes exec_role
 	ServingRevisions    []string // revisions currently receiving traffic
 	// TemplateRead records that the revision template came back, so SecretEnv
@@ -183,10 +185,9 @@ func serviceImages(ctx context.Context, client cloudRunAPI, projectID, id string
 
 // cloudRunMetadata builds a service's metadata. Exposure has three states:
 // internal ingress (public=false, IAM irrelevant — not internet-routable),
-// ingress=all with a public invoker binding (confirmed), and ingress=all with
-// the binding absent OR unreadable (possible). An unreadable IAM policy is
-// unknown, so it must read neither as confirmed nor as safe: it keeps the
-// network-level "possible" tier and records no invoker_public flag.
+// public ingress with an open invoker gate (confirmed), and public ingress
+// without confirmation (possible). invoker_public records an observed binding
+// result only when the collector actually reads the policy.
 func cloudRunMetadata(ctx context.Context, client cloudRunAPI, projectID string, s cloudRunService) map[string]string {
 	m := map[string]string{
 		"public": fmt.Sprintf("%t", s.PublicNet),
@@ -194,12 +195,21 @@ func cloudRunMetadata(ctx context.Context, client cloudRunAPI, projectID string,
 	}
 	if s.PublicNet {
 		m["public_access"] = asset.PublicAccessPossible
-		if s.Region == "" {
+		if s.InvokerIAMDisabled {
+			m["invoker_iam_disabled"] = "true"
+		}
+		if s.IAPEnabled {
+			// Service-level IAP authenticates all ingress paths before the
+			// invoker check. Its own access policy has not been measured.
+			m["iap_enabled"] = "true"
+		} else if s.InvokerIAMDisabled {
+			m["public_access"] = asset.PublicAccessConfirmed
+		} else if s.Region == "" {
 			log.FromContext(ctx).Warn().Str("service", s.Name).
 				Msg("cloudrun: service has no location label; invoker IAM unread, exposure stays possible")
 		} else if public, err := invokerPublic(ctx, client, projectID, s); err != nil {
 			log.FromContext(ctx).Warn().Err(err).Str("service", s.Name).
-				Msg("cloudrun: invoker IAM policy unreadable; exposure stays possible")
+				Msg("cloudrun: invoker IAM access undetermined; exposure stays possible")
 		} else {
 			m["invoker_public"] = fmt.Sprintf("%t", public)
 			if public {
@@ -294,33 +304,38 @@ func (r *realCloudRun) RevisionImages(ctx context.Context, projectID, region, re
 
 func (r *realCloudRun) InvokerPublic(ctx context.Context, projectID, region, service string) (bool, error) {
 	resource := fmt.Sprintf("projects/%s/locations/%s/services/%s", projectID, region, service)
-	policy, err := r.svc.Projects.Locations.Services.GetIamPolicy(resource).Context(ctx).Do()
+	policy, err := r.svc.Projects.Locations.Services.GetIamPolicy(resource).OptionsRequestedPolicyVersion(3).Context(ctx).Do()
 	if err != nil {
 		return false, fmt.Errorf("InvokerPublic: %w", err)
 	}
-	return invokerIsPublic(policy), nil
+	return invokerIsPublic(policy)
 }
 
-// invokerIsPublic reports whether policy grants roles/run.invoker to
-// allUsers/allAuthenticatedUsers. A binding carrying an IAM Condition counts
-// too, as the GCS and Artifact Registry grades count theirs: the condition is
-// not evaluated here, and an unevaluated condition is no evidence that the
-// grant is closed.
-func invokerIsPublic(policy *run.Policy) bool {
+// A conditional public binding can admit some requests. Without evaluating
+// the condition for an actual request, the grant remains undetermined.
+func invokerIsPublic(policy *run.Policy) (bool, error) {
 	if policy == nil {
-		return false
+		return false, errors.New("missing Cloud Run invoker policy")
 	}
+	conditional := false
 	for _, b := range policy.Bindings {
 		if b == nil || b.Role != "roles/run.invoker" {
 			continue
 		}
-		for _, m := range b.Members {
-			if m == "allUsers" || m == "allAuthenticatedUsers" {
-				return true
+		for _, member := range b.Members {
+			if member != "allUsers" && member != "allAuthenticatedUsers" {
+				continue
 			}
+			if b.Condition == nil {
+				return true, nil
+			}
+			conditional = true
 		}
 	}
-	return false
+	if conditional {
+		return false, errors.New("public Cloud Run invoker grant depends on an IAM condition")
+	}
+	return false, nil
 }
 
 // toCloudRunService maps the API's Service to the neutral view.
@@ -335,6 +350,8 @@ func toCloudRunService(s *run.Service) cloudRunService {
 		// Default ingress is "all" (public) when the annotation is absent.
 		ingress := s.Metadata.Annotations["run.googleapis.com/ingress"]
 		c.PublicNet = ingress == "" || ingress == "all"
+		c.InvokerIAMDisabled = s.Metadata.Annotations["run.googleapis.com/invoker-iam-disabled"] == "true"
+		c.IAPEnabled = s.Metadata.Annotations["run.googleapis.com/iap-enabled"] == "true"
 		c.FunctionGen2 = s.Metadata.Labels["goog-managed-by"] == "cloudfunctions"
 	}
 	if s.Spec != nil && s.Spec.Template != nil && s.Spec.Template.Spec != nil {

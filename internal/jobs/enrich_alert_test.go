@@ -351,7 +351,7 @@ func TestFingerprintInput_SecretValidity(t *testing.T) {
 		enrichcache.Fingerprint(fingerprintInput(leak(finding.SecretValidityInactive))))
 	none := finding.Finding{ID: "s", Source: "ghas_secrets", CheckID: "stripe_secret_key"}
 	assert.Equal(t,
-		enrichcache.Fingerprint(enrichcache.FingerprintInput{FindingID: "s", CheckID: "stripe_secret_key"}),
+		enrichcache.Fingerprint(enrichcache.FingerprintInput{FindingID: "s", Source: "ghas_secrets", CheckID: "stripe_secret_key"}),
 		enrichcache.Fingerprint(fingerprintInput(none)))
 }
 
@@ -433,4 +433,14 @@ func TestEnrichWorker_ChannelCheckError_StillRetries(t *testing.T) {
 	work(t, w, f.ID)
 	assert.Empty(t, cache.entries[f.ID].InputFP)
 	assert.Empty(t, cache.alerts)
+}
+
+func TestGKEExposureEvidenceInvalidatesLegacyFingerprints(t *testing.T) {
+	f := finding.Finding{ID: "gke", Source: "cspm", CheckID: "gcp-gke-public-endpoint"}
+	unverified := fingerprintInput(f)
+	old := unverified
+	old.GKEEndpointEvidence = ""
+	assert.NotEqual(t, enrichcache.Fingerprint(old), enrichcache.Fingerprint(unverified))
+	f.Metadata = map[string]string{finding.GKEOpenEndpointKey: "true"}
+	assert.NotEqual(t, enrichcache.Fingerprint(unverified), enrichcache.Fingerprint(fingerprintInput(f)))
 }

@@ -100,6 +100,10 @@ func (s *Service) correlateStaged(ctx context.Context, rules []Rule, version tim
 		scope = partialScopeFor(rules, typesOf(changed))
 		types = scope.full
 	}
+	var withdrawn *withdrawals
+	if changed == nil {
+		withdrawn = beginWithdrawals()
+	}
 	snapshot, err := loader.StageView(ctx, types, *s.staged)
 	if err == nil && changed != nil {
 		err = stagePartialRows(ctx, loader, snapshot, scope, changed, *s.staged)
@@ -149,6 +153,7 @@ func (s *Service) correlateStaged(ctx context.Context, rules []Rule, version tim
 			}
 		}
 		graph := NewGraph(input)
+		withdrawn.observe(ctx, s.assets, rule, graph)
 		if changed != nil {
 			graph.changedIDs, graph.changedTypes, graph.changedSCPAccounts = changedSet, changedTypes, changedAccounts
 		}
@@ -160,6 +165,7 @@ func (s *Service) correlateStaged(ctx context.Context, rules []Rule, version tim
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			withdrawn.emitted(edge)
 			if err := snapshot.StageEdges([]asset.Edge{edge}); err != nil {
 				return err
 			}
@@ -219,6 +225,7 @@ func (s *Service) correlateStaged(ctx context.Context, rules []Rule, version tim
 	if err != nil {
 		return 0, err
 	}
+	withdrawn.retract(ctx, s.assets)
 	for original, staged := range pending {
 		original.mu.Lock()
 		original.pending = staged.pending

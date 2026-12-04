@@ -113,6 +113,17 @@ const probeCombinationCap = 4096
 // A required key that is present but unreadable (malformed JSON rules) is no
 // better than an absent one: the predicate never saw the data.
 func (c Check) Evaluable(a asset.Asset) bool {
+	if c.ID == "gcp-cloudrun-unauthenticated" {
+		if a.Metadata["public"] == "false" {
+			return true
+		} // Internal ingress excludes this check.
+		if a.Metadata["public_access"] == asset.PublicAccessPossible && a.Metadata["invoker_public"] != "false" {
+			// Public ingress was observed, but a binding was unread or conditional,
+			// or service-level IAP gates invocation.
+			// Silence cannot close an earlier confirmed grant.
+			return false
+		}
+	}
 	a = gcpIAMObservedMetadata(a)
 	a = awsIAMObservedMetadata(a)
 	if structuredMetadataUnreadable(a, c.RequiredKeys) {

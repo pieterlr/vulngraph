@@ -25,6 +25,7 @@ import (
 //     fluctuations don't cause unnecessary re-enrichment.
 type FingerprintInput struct {
 	FindingID      string
+	Source         string
 	CheckID        string
 	Type           string
 	Severity       string
@@ -49,7 +50,10 @@ type FingerprintInput struct {
 	// see and moves the must-fix class (active/unknown vs inactive), so without
 	// it a key GitHub found revoked kept its cached class. Empty — and then not
 	// hashed — for every other finding.
-	SecretValidity string
+	SecretValidity      string
+	GKEEndpointEvidence string
+	// PeerInputs captures measured peer evidence used by the scorer.
+	PeerInputs string
 }
 
 // Fingerprint returns a stable hex sha256 over the canonical serialization of
@@ -115,6 +119,21 @@ func writeFingerprintBody(b *strings.Builder, in FingerprintInput) {
 	if in.RootCause != "" {
 		b.WriteString("root_cause:")
 		b.WriteString(in.RootCause)
+		b.WriteByte('\n')
+	}
+	if in.Source != "" {
+		b.WriteString("source=")
+		b.WriteString(in.Source)
+		b.WriteByte('\n')
+	}
+	if in.PeerInputs != "" {
+		b.WriteString("peers:")
+		b.WriteString(in.PeerInputs)
+		b.WriteByte('\n')
+	}
+	if in.GKEEndpointEvidence != "" {
+		b.WriteString("gke_endpoint:")
+		b.WriteString(in.GKEEndpointEvidence)
 		b.WriteByte('\n')
 	}
 	if in.SecretValidity != "" {

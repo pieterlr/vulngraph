@@ -120,8 +120,35 @@ through a GitHub App you own.
 
 No credentials are stored. The worker reads the cluster it runs in, using its own service account. Apply the
 read-only RBAC in [Kubernetes connector RBAC](../deploy/README.md#kubernetes-connector-rbac), then create a
-connector with provider **kubernetes** and no fields. Other clusters are scanned by running a Vulngraph worker
-in them.
+connector with provider **kubernetes**. A single cluster defaults to the inventory prefix `in-cluster`. For
+multiple clusters, set a distinct `config.cluster_name` per cluster and set `config.kube_system_uid` to
+the output of `kubectl get namespace kube-system -o jsonpath='{.metadata.uid}'` on that cluster. Bootstrap
+accepts the same values through `K8S_CLUSTER_NAME` and `K8S_CLUSTER_UID`. Workers use their local service
+account. A shared River queue can dispatch a job to another cluster’s worker; verification rejects that
+attempt. There is no cluster-aware dispatch. Without an explicit UID, the first verified listing binds the scope.
+
+Each prefix belongs to one connector, including disabled connectors. An existing uncontested connector keeps
+its asset IDs. Legacy connectors sharing a prefix report an error before writing inventory or issuing deletion
+proofs. Register each affected cluster under a distinct new prefix and verify inventory before removing the
+old registrations. Historical rows with ambiguous ownership require operator reconciliation. The upgrade
+preserves and quarantines pending deletion proofs from Kubernetes connectors and all pending proofs whose
+connector has already been deleted, since the former provider cannot be established. The original connector can recover an already-absent pod even after its hash was pruned. A successful
+UID-verified, complete listing of its exact cluster checks the old pod ID against the pods it saw. A pod
+still present, a partial listing, or a different connector cannot release the old proof. The normal
+deletion limits and multi-connector ownership checks still apply. Other resource types and orphan
+proofs stay quarantined until a new attributable observation and subsequent proven departure, or the
+proof expires under normal retention. A prefix alone cannot establish a deleted owner's identity.
+
+Stop old workers before applying the migration. A registered scope survives connector removal even
+when its config cannot be decrypted. For an unregistered legacy connector with unreadable config,
+restore the encryption key before removing it or registering or syncing Kubernetes inventory. Prefixes and ownership
+for connectors deleted before this upgrade cannot be reconstructed from their missing config. Review
+those historical rows and pending proofs before reusing a prefix.
+
+A replacement connector may reuse a deleted connector’s verified prefix for the same kube-system UID.
+A cluster recreated with a new UID needs a new prefix. When a legacy connector was deleted before its UID
+could be verified, its prefix stays reserved because historical assets can still carry it. A new connector
+deleted before its first collection can release its unused prefix.
 
 ## Check it worked
 

@@ -3,6 +3,7 @@ package correlate
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -34,6 +35,26 @@ type fakeWriter struct {
 	got         []asset.Edge
 	annotations []asset.Annotation
 	err         error
+	// stale is what StaleExposureSources reports; retracted records each
+	// RetractExposure call's ids.
+	stale     []string
+	staleErr  error
+	retracted [][]string
+}
+
+func (f *fakeWriter) StaleExposureSources(_ context.Context, _ time.Time, candidates []string) ([]string, error) {
+	var ids []string
+	for _, id := range candidates {
+		if slices.Contains(f.stale, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, f.staleErr
+}
+
+func (f *fakeWriter) RetractExposure(_ context.Context, ids []string, _ time.Time) error {
+	f.retracted = append(f.retracted, ids)
+	return nil
 }
 
 func (f *fakeWriter) BeginDerivedUpdate(context.Context) (time.Time, error) { return time.Now(), f.err }
