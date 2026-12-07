@@ -2815,6 +2815,7 @@
       "status": "unmeasured",
       "entries": [
         "collection:internal/collect/oci:Collect",
+        "collection:internal/collect/oci:collectRegional",
         "collector:TypeOCI",
         "module:internal/collect/oci/oci.go"
       ],
