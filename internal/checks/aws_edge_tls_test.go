@@ -34,6 +34,8 @@ func TestAWSEdgeTLSChecks(t *testing.T) {
 
 		{"cloudfront default certificate", awsCloudFrontNoPQCTLS, edgeAsset(cloudfrontAsset, map[string]string{"default_certificate": "true"}), true},
 		{"cloudfront TLS 1.2 policy", awsCloudFrontNoPQCTLS, edgeAsset(cloudfrontAsset, map[string]string{"default_certificate": "false", "minimum_protocol_version": "TLSv1.2_2021"}), true},
+		{"mixed protocol policy", awsCloudFrontNoPQCTLS, edgeAsset(cloudfrontAsset, map[string]string{"minimum_protocol_version": "TLSv1.2_2025"}), true},
+		{"unknown future viewer policy", awsCloudFrontNoPQCTLS, edgeAsset(cloudfrontAsset, map[string]string{"minimum_protocol_version": "future"}), false},
 		{"cloudfront TLS 1.3 policy", awsCloudFrontNoPQCTLS, edgeAsset(cloudfrontAsset, map[string]string{"default_certificate": "false", "minimum_protocol_version": "TLSv1.3_2025"}), false},
 		{"cloudfront custom certificate with no policy read", awsCloudFrontNoPQCTLS, edgeAsset(cloudfrontAsset, map[string]string{"default_certificate": "false"}), false},
 		{"cloudfront nothing read", awsCloudFrontNoPQCTLS, edgeAsset(cloudfrontAsset, map[string]string{}), false},
@@ -85,4 +87,39 @@ func TestLambdaFunctionURLNoIAMClosesWhenURLRemoved(t *testing.T) {
 	if c.Evaluable(edgeAsset("lambda_function", map[string]string{})) {
 		t.Fatal("an unread function URL must not close the finding")
 	}
+}
+
+func TestELBv2PQCPolicyEvidence(t *testing.T) {
+	check, ok := Default().ByID("aws-elbv2-listener-no-pqc-tls")
+	require.True(t, ok)
+	const classical = "TLS:443=ELBSecurityPolicy-2016-08"
+	const hybrid = "TLS:8443=ELBSecurityPolicy-TLS13-1-0-FIPS-PQ-2025-09"
+	const future = "TLS:8444=ELBSecurityPolicy-Future-PQ-2030-01"
+	for _, tc := range []struct {
+		name, policies       string
+		violates, conclusive bool
+	}{
+		{"classical", classical, true, true},
+		{"hybrid", hybrid, false, true},
+		{"pure ML-KEM", "HTTPS:443=ELBSecurityPolicy-TLS13-1-3-CNSA2-INTEROP1-FIPS-PQ-2026-07", false, true},
+		{"unrecognized", future, false, false},
+		{"missing policy", "TLS:443=", false, false},
+		{"known and unrecognized", hybrid + "," + future, false, false},
+		{"unrecognized then classical", future + "," + classical, true, true},
+		{"classical then unrecognized", classical + "," + future, true, true},
+		{"no TLS listener", "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := "network"
+			if tc.name == "pure ML-KEM" {
+				typ = "application"
+			}
+			a := lbAsset(map[string]string{"type": typ, "tls_listener_policies": tc.policies})
+			require.Equal(t, tc.violates, check.Violates(a))
+			require.Equal(t, tc.conclusive, check.Evaluable(a))
+		})
+	}
+	require.False(t, check.Evaluable(lbAsset(map[string]string{"type": "application"})))
+	require.False(t, check.Evaluable(lbAsset(map[string]string{"tls_listener_policies": classical})))
+	require.True(t, check.Evaluable(lbAsset(map[string]string{"type": "classic"})))
 }

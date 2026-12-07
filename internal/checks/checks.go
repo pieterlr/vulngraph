@@ -113,6 +113,15 @@ const probeCombinationCap = 4096
 // A required key that is present but unreadable (malformed JSON rules) is no
 // better than an absent one: the predicate never saw the data.
 func (c Check) Evaluable(a asset.Asset) bool {
+	if c.ID == "aws-elbv2-listener-no-pqc-tls" {
+		_, conclusive := elbv2PQCPosture(a)
+		return conclusive
+	}
+	if c.ID == "aws-cloudfront-no-pqc-tls" {
+		// An unfamiliar policy can suppress emission, but cannot prove that a
+		// previously observed viewer policy now requires TLS 1.3.
+		return cloudFrontNoPQC(a) || (a.Metadata["default_certificate"] == "false" && a.Metadata["minimum_protocol_version"] == "TLSv1.3_2025")
+	}
 	if c.ID == "gcp-cloudrun-unauthenticated" {
 		if a.Metadata["public"] == "false" {
 			return true

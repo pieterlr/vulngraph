@@ -190,3 +190,24 @@ func TestControlPlaneSignals_AuditStdoutAndGarbage(t *testing.T) {
 	require.NotContains(t, got, "apiserver_audit_log_maxage")
 	require.Equal(t, "200", got["apiserver_audit_log_maxsize"])
 }
+
+func TestAPIServerTLSCurvePreferenceEvidence(t *testing.T) {
+	pods := kubeadmMirrorPods(t)
+	base := pods[0].DeepCopy()
+	const key = "apiserver_tls_curve_preferences"
+	require.NotContains(t, controlPlaneSignals([]corev1.Pod{*base}), key)
+	configured := base.DeepCopy()
+	configured.Spec.Containers[0].Command = append(configured.Spec.Containers[0].Command, "--tls-curve-preferences=0x11ec", "--tls-curve-preferences", "035,+23")
+	require.Equal(t, "4588,29,23", controlPlaneSignals([]corev1.Pod{*configured})[key])
+	require.NotContains(t, controlPlaneSignals([]corev1.Pod{*configured, *base}), key)
+
+	decimal := base.DeepCopy()
+	decimal.Spec.Containers[0].Command = append(decimal.Spec.Containers[0].Command, "--tls-curve-preferences=4588,29,23")
+	require.Equal(t, "4588,29,23", controlPlaneSignals([]corev1.Pod{*configured, *decimal})[key])
+
+	for _, invalid := range []string{"invalid", "029", "0", "-1", "65536", "29,0x1d"} {
+		pod := base.DeepCopy()
+		pod.Spec.Containers[0].Command = append(pod.Spec.Containers[0].Command, "--tls-curve-preferences="+invalid)
+		require.NotContains(t, controlPlaneSignals([]corev1.Pod{*pod}), key, invalid)
+	}
+}

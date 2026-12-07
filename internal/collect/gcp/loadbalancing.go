@@ -1,6 +1,7 @@
 package gcp
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -75,7 +76,7 @@ func collectLoadBalancing(ctx context.Context, client lbAPI, projectID string, n
 			byLink[p.SelfLink] = p
 		}
 	}
-	proxy := func(kind, name, region, policy string, certs []string) {
+	proxy := func(kind, name, region, policy string, certs []string, managedTLS bool) {
 		scope := scopeName(region)
 		md := map[string]string{
 			"kind":              kind,
@@ -84,6 +85,16 @@ func collectLoadBalancing(ctx context.Context, client lbAPI, projectID string, n
 			// GKE's Ingress controller names the proxies it creates k8s2-ts-…
 			// (and k8s-tps-… before ingress v2).
 			"gke_ingress": strconv.FormatBool(strings.HasPrefix(name, "k8s2-ts-") || strings.HasPrefix(name, "k8s-tps-")),
+		}
+		// On supported frontends GCP defaults both an unattached policy and a
+		// readable policy with an unset mode. An unread attachment is unknown.
+		if managedTLS {
+			switch {
+			case policy == "":
+				md["post_quantum_key_exchange_policy"] = "DEFAULT"
+			case byLink[policy] != nil:
+				md["post_quantum_key_exchange_policy"] = cmp.Or(byLink[policy].PostQuantumKeyExchange, "DEFAULT")
+			}
 		}
 		if weak, why, ok := sslPolicyWeakness(policy, byLink); ok {
 			md["ssl_policy_weak"] = strconv.FormatBool(weak)
@@ -95,24 +106,59 @@ func collectLoadBalancing(ctx context.Context, client lbAPI, projectID string, n
 			Region: scope, AccountID: projectID, Metadata: md, DiscoveredAt: now, LastSeen: now,
 		})
 	}
-	https, httpsUnreachable, err := client.TargetHTTPSProxies(ctx, projectID)
-	errs = append(errs, err, unreachableErr("target https proxies", httpsUnreachable))
+	https, httpsUnreachable, httpsErr := client.TargetHTTPSProxies(ctx, projectID)
+	ssl, sslErr := client.TargetSSLProxies(ctx, projectID)
+	errs = append(errs, httpsErr, unreachableErr("target https proxies", httpsUnreachable), sslErr)
+
+	// Global HTTPS and SSL proxies share a legacy asset-ID namespace. A
+	// positive observation may overwrite the other kind if that listing was
+	// incomplete. Regional HTTPS proxies have their own scope in the ID.
+	globalHTTPSComplete := httpsErr == nil && !slices.ContainsFunc(httpsUnreachable, func(scope string) bool {
+		return !strings.HasPrefix(scope, "regions/")
+	})
+	withheld := ambiguousGlobalProxyNames(https, globalHTTPSComplete, ssl, sslErr == nil)
+	if len(withheld) != 0 {
+		errs = append(errs, fmt.Errorf("withheld %d ambiguous global target proxy IDs: HTTPS and SSL listings must establish a unique kind", len(withheld)))
+	}
 	for _, p := range https {
-		if p != nil && p.Name != "" {
-			proxy("https", p.Name, p.Region, p.SslPolicy, p.SslCertificates)
+		if p != nil && p.Name != "" && (p.Region != "" || !withheld[p.Name]) {
+			// Global HTTPS proxies also serve Traffic Director, where Envoy
+			// terminates TLS. Only infer LB defaults with managed frontend
+			// evidence. proxyBind and authorizationPolicy are mesh-only.
+			managedTLS := !p.ProxyBind && p.AuthorizationPolicy == "" &&
+				(p.Region != "" || p.SslPolicy != "" || len(p.SslCertificates) > 0 || p.CertificateMap != "")
+			proxy("https", p.Name, p.Region, p.SslPolicy, p.SslCertificates, managedTLS)
 		}
 	}
-	ssl, err := client.TargetSSLProxies(ctx, projectID)
-	errs = append(errs, err)
 	for _, p := range ssl {
-		if p != nil && p.Name != "" {
-			proxy("ssl", p.Name, "", p.SslPolicy, p.SslCertificates)
+		if p != nil && p.Name != "" && !withheld[p.Name] {
+			proxy("ssl", p.Name, "", p.SslPolicy, p.SslCertificates, true)
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
 		return assets, fmt.Errorf("collectLoadBalancing: %w", err)
 	}
 	return assets, nil
+}
+
+func ambiguousGlobalProxyNames(https []*compute.TargetHttpsProxy, httpsComplete bool, ssl []*compute.TargetSslProxy, sslComplete bool) map[string]bool {
+	sslNames := make(map[string]bool, len(ssl))
+	withheld := map[string]bool{}
+	for _, p := range ssl {
+		if p == nil || p.Name == "" {
+			continue
+		}
+		sslNames[p.Name] = true
+		if !httpsComplete {
+			withheld[p.Name] = true
+		}
+	}
+	for _, p := range https {
+		if p != nil && p.Name != "" && p.Region == "" && (!sslComplete || sslNames[p.Name]) {
+			withheld[p.Name] = true
+		}
+	}
+	return withheld
 }
 
 func unreachableErr(what string, scopes []string) error {
@@ -269,7 +315,7 @@ func (r *realLB) BackendServices(ctx context.Context, projectID string) ([]*comp
 func (r *realLB) TargetHTTPSProxies(ctx context.Context, projectID string) ([]*compute.TargetHttpsProxy, []string, error) {
 	var out []*compute.TargetHttpsProxy
 	var unreachable []string
-	err := r.svc.TargetHttpsProxies.AggregatedList(projectID).Pages(ctx, func(p *compute.TargetHttpsProxyAggregatedList) error {
+	err := r.svc.TargetHttpsProxies.AggregatedList(projectID).IncludeAllScopes(true).Pages(ctx, func(p *compute.TargetHttpsProxyAggregatedList) error {
 		unreachable = append(unreachable, p.Unreachables...)
 		for scope, s := range p.Items {
 			if s.Warning != nil && scopedWarning(s.Warning.Code) {
@@ -277,10 +323,13 @@ func (r *realLB) TargetHTTPSProxies(ctx context.Context, projectID string) ([]*c
 			}
 			out = append(out, s.TargetHttpsProxies...)
 		}
+		if p.Warning != nil && scopedWarning(p.Warning.Code) {
+			return fmt.Errorf("listing warning %s", p.Warning.Code)
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("TargetHTTPSProxies: %w", err)
+		return out, unreachable, fmt.Errorf("TargetHTTPSProxies: %w", err)
 	}
 	return out, unreachable, nil
 }
@@ -289,9 +338,12 @@ func (r *realLB) TargetSSLProxies(ctx context.Context, projectID string) ([]*com
 	var out []*compute.TargetSslProxy
 	if err := r.svc.TargetSslProxies.List(projectID).Pages(ctx, func(p *compute.TargetSslProxyList) error {
 		out = append(out, p.Items...)
+		if p.Warning != nil && scopedWarning(p.Warning.Code) {
+			return fmt.Errorf("listing warning %s", p.Warning.Code)
+		}
 		return nil
 	}); err != nil {
-		return nil, fmt.Errorf("TargetSSLProxies: %w", err)
+		return out, fmt.Errorf("TargetSSLProxies: %w", err)
 	}
 	return out, nil
 }
@@ -299,7 +351,7 @@ func (r *realLB) TargetSSLProxies(ctx context.Context, projectID string) ([]*com
 func (r *realLB) SSLPolicies(ctx context.Context, projectID string) ([]*compute.SslPolicy, []string, error) {
 	var out []*compute.SslPolicy
 	var unreachable []string
-	err := r.svc.SslPolicies.AggregatedList(projectID).Pages(ctx, func(p *compute.SslPoliciesAggregatedList) error {
+	err := r.svc.SslPolicies.AggregatedList(projectID).IncludeAllScopes(true).Pages(ctx, func(p *compute.SslPoliciesAggregatedList) error {
 		unreachable = append(unreachable, p.Unreachables...)
 		for scope, s := range p.Items {
 			if s.Warning != nil && scopedWarning(s.Warning.Code) {
@@ -310,7 +362,7 @@ func (r *realLB) SSLPolicies(ctx context.Context, projectID string) ([]*compute.
 		return nil
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("SSLPolicies: %w", err)
+		return out, unreachable, fmt.Errorf("SSLPolicies: %w", err)
 	}
 	return out, unreachable, nil
 }

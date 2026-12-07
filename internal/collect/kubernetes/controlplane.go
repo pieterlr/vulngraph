@@ -1,6 +1,7 @@
 package kubernetes
 
 import (
+	"math"
 	"path"
 	"slices"
 	"sort"
@@ -125,16 +126,19 @@ func componentFlags(pod corev1.Pod, component string) (map[string]string, bool) 
 		if !found {
 			return nil, false // a positional argument: not a shape we understand
 		}
-		if k, v, eq := strings.Cut(name, "="); eq {
-			flags[k] = v
-			continue
+		key, value, inline := strings.Cut(name, "=")
+		if !inline {
+			value = "true"
+			if i+1 < len(rest) && (!strings.HasPrefix(rest[i+1], "-") || rest[i+1] == "-") {
+				i++
+				value = rest[i]
+			}
 		}
-		if i+1 < len(rest) && (!strings.HasPrefix(rest[i+1], "-") || rest[i+1] == "-") {
-			flags[name] = rest[i+1]
-			i++
-			continue
+		// pflag appends repeated int32Slice occurrences in command-line order.
+		if previous, exists := flags[key]; key == "tls-curve-preferences" && exists {
+			value = previous + "," + value
 		}
-		flags[name] = "true"
+		flags[key] = value
 	}
 	return flags, true
 }
@@ -286,7 +290,30 @@ func apiserverSettings(r settingReader) {
 	r.set("etcd_ca_set", "etcd-cafile")
 	r.set("encryption_provider_config_set", "encryption-provider-config")
 	r.value("tls_cipher_suites", "tls-cipher-suites", "")
+	if groups, ok := tlsCurvePreferences(flags["tls-curve-preferences"]); ok {
+		r.out["tls_curve_preferences"] = groups
+	}
 	r.boolean("service_account_extend_token_expiration", "service-account-extend-token-expiration", true)
+}
+
+// tlsCurvePreferences follows pflag.Int32Slice's base-0 integer syntax and the
+// API server's uniqueness and range checks. Keep version-specific group support
+// with the remote API server; the collector's Go version may differ.
+func tlsCurvePreferences(value string) (string, bool) {
+	if value == "" {
+		return "", false
+	}
+	groups := strings.Split(value, ",")
+	seen := make(map[int64]bool, len(groups))
+	for i, group := range groups {
+		id, err := strconv.ParseInt(group, 0, 32)
+		if err != nil || id < 1 || id > math.MaxUint16 || seen[id] {
+			return "", false
+		}
+		seen[id] = true
+		groups[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(groups, ","), true
 }
 
 // admissionPlugins is the effective admission set: the defaults plus
