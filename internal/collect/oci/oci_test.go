@@ -7,14 +7,20 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/oracle/oci-go-sdk/v65/containerengine"
 	"github.com/oracle/oci-go-sdk/v65/core"
+	"github.com/oracle/oci-go-sdk/v65/identity"
 	"github.com/stretchr/testify/require"
+	"github.com/vulngraph/vulngraph/internal/app/asset"
 	"github.com/vulngraph/vulngraph/internal/checks"
 	"github.com/vulngraph/vulngraph/internal/collect"
 )
@@ -26,7 +32,7 @@ func TestSignedSDKBucketReads(t *testing.T) {
 	cfg := map[string]string{"tenancy_id": "tenant", "user_id": "user", "region": "eu-frankfurt-1", "compartment_id": "comp", "namespace": "testns", "fingerprint": "aa:bb", "private_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))}
 	for _, mode := range []string{"pages", "empty", "namespace", "null", "forbidden", "scope", "detail-scope", "duplicate", "loop", "absent-access"} {
 		t.Run(mode, func(t *testing.T) {
-			c, err := clientFor(cfg)
+			c, err := clientFor(cfg, nil)
 			require.NoError(t, err)
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" || !strings.Contains(r.Header.Get("Authorization"), `keyId="tenant/user/aa:bb"`) {
@@ -205,6 +211,7 @@ func TestComputeAndOKERegionalInventory(t *testing.T) {
 				require.Len(t, res.Assets, 3)
 				require.Equal(t, "oci_instance", res.Assets[0].Type)
 				require.Equal(t, "STOPPED", res.Assets[0].Metadata["lifecycle_state"])
+				require.Equal(t, []collect.TerminalAsset{{ID: "gone", AssetType: "oci_instance", Region: "eu-frankfurt-1"}}, res.OCITerminal)
 				require.Equal(t, "oci_oke_cluster", res.Assets[1].Type)
 				require.NotContains(t, res.Assets[1].Metadata, "endpoint_public_ip_enabled")
 				require.Equal(t, "false", res.Assets[2].Metadata["endpoint_public_ip_enabled"])
@@ -220,4 +227,125 @@ func TestComputeAndOKERegionalInventory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTenancyDiscovery(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	cfg := map[string]string{"tenancy_id": "tenant", "user_id": "user", "region": "eu-frankfurt-1", "fingerprint": "aa:bb", "private_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))}
+	p, err := providerFor(cfg)
+	require.NoError(t, err)
+	for _, mode := range []string{"complete", "repeat", "denied"} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := identity.NewIdentityClientWithConfigurationProvider(p)
+			require.NoError(t, err)
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Header.Get("Authorization") == "" {
+					t.Error("unsigned request")
+				}
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/tenant/regionSubscriptions"):
+					_, _ = w.Write([]byte(`[{"regionName":"eu-frankfurt-1","status":"READY"},{"regionName":"us-ashburn-1","status":"IN_PROGRESS"}]`))
+				case strings.HasSuffix(r.URL.Path, "/compartments"):
+					q := r.URL.Query()
+					if q.Get("compartmentId") != "tenant" || q.Get("compartmentIdInSubtree") != "true" || q.Get("lifecycleState") != "ACTIVE" || q.Get("accessLevel") != "ANY" {
+						t.Errorf("bad scope %s", r.URL.RawQuery)
+					}
+					if q.Get("page") == "" {
+						w.Header().Set("opc-next-page", "next")
+						_, _ = w.Write([]byte(`[{"id":"child","lifecycleState":"ACTIVE"}]`))
+						return
+					}
+					if mode == "denied" {
+						w.WriteHeader(403)
+						return
+					}
+					if mode == "repeat" {
+						w.Header().Set("opc-next-page", "next")
+					}
+					_, _ = w.Write([]byte(`[{"id":"grandchild","lifecycleState":"ACTIVE"}]`))
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			c.Host = srv.URL
+			c.HTTPClient = srv.Client()
+			regions, compartments, err := discover(context.Background(), c, "tenant")
+			if mode != "complete" {
+				require.Error(t, err)
+				require.Empty(t, compartments)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"eu-frankfurt-1"}, regions)
+			require.Equal(t, []string{"tenant", "child", "grandchild"}, compartments)
+		})
+	}
+}
+
+func TestTenancyReadScopesIsolatesDeniedCompartment(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	cfg := map[string]string{"region": "home", "compartment_id": "tenant"}
+	r, err := readScopes(context.Background(), cfg, []string{"east", "west"}, []string{"A", "B"}, func(_ context.Context, c map[string]string) (collect.Result, error) {
+		key := c["region"] + "/" + c["compartment_id"]
+		mu.Lock()
+		calls = append(calls, key)
+		mu.Unlock()
+		if key == "east/B" {
+			return collect.Result{}, fmt.Errorf("denied")
+		}
+		return collect.Result{Assets: []asset.Asset{{ID: key}}}, nil
+	})
+	require.NoError(t, err)
+	require.True(t, r.Partial)
+	require.ElementsMatch(t, []string{"east/A", "east/B", "west/A", "west/B"}, calls)
+	// Scopes are read concurrently and merged in scope order.
+	ids := make([]string, 0, len(r.Assets))
+	for _, a := range r.Assets {
+		ids = append(ids, a.ID)
+	}
+	require.Equal(t, []string{"east/A", "west/A", "west/B"}, ids)
+	require.Equal(t, "tenant", cfg["compartment_id"])
+}
+
+// Scopes are read at most scopeConcurrency at a time, and a read that panics
+// is one incomplete scope, not a crashed sync.
+func TestTenancyReadScopesBoundsConcurrencyAndSurvivesAPanic(t *testing.T) {
+	var running, peak atomic.Int32
+	compartments := make([]string, 20)
+	for i := range compartments {
+		compartments[i] = fmt.Sprintf("c%02d", i)
+	}
+	r, err := readScopes(context.Background(), map[string]string{}, []string{"east"}, compartments, func(_ context.Context, c map[string]string) (collect.Result, error) {
+		now := running.Add(1)
+		defer running.Add(-1)
+		for {
+			old := peak.Load()
+			if now <= old || peak.CompareAndSwap(old, now) {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+		if c["compartment_id"] == "c07" {
+			panic("boom")
+		}
+		return collect.Result{Assets: []asset.Asset{{ID: c["compartment_id"]}}}, nil
+	})
+	require.NoError(t, err)
+	require.True(t, r.Partial)
+	require.Len(t, r.Assets, 19)
+	require.LessOrEqual(t, peak.Load(), int32(scopeConcurrency))
+	require.Greater(t, peak.Load(), int32(1))
+}
+
+func TestTenancyReadScopesStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := readScopes(ctx, map[string]string{}, []string{"east"}, []string{"A", "B", "C"}, func(context.Context, map[string]string) (collect.Result, error) {
+		cancel()
+		return collect.Result{}, nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
 }
