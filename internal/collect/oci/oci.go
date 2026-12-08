@@ -45,46 +45,54 @@ func clientFor(cfg map[string]string, h *http.Client) (objectstorage.ObjectStora
 	return c, nil
 }
 
-func readScope(ctx context.Context, cfg map[string]string, h *http.Client) (collect.Result, error) {
+func readScope(ctx context.Context, cfg map[string]string, h *http.Client) (collect.Result, scopeEvidence, error) {
+	var ev scopeEvidence
 	c, err := clientFor(cfg, h)
 	if err != nil {
-		return collect.Result{}, err
+		return collect.Result{}, ev, err
 	}
 	res, err := readBuckets(ctx, c, cfg)
 	if err != nil {
-		return collect.Result{}, err
+		return collect.Result{}, ev, err
 	}
 	p, err := providerFor(cfg)
 	if err != nil {
-		return collect.Result{}, err
+		return collect.Result{}, ev, err
 	}
 	vm, err := core.NewComputeClientWithConfigurationProvider(p)
 	if err != nil {
-		return collect.Result{}, fmt.Errorf("oci: cannot initialize compute client")
+		return collect.Result{}, ev, fmt.Errorf("oci: cannot initialize compute client")
 	}
 	oke, err := containerengine.NewContainerEngineClientWithConfigurationProvider(p)
 	if err != nil {
-		return collect.Result{}, fmt.Errorf("oci: cannot initialize OKE client")
+		return collect.Result{}, ev, fmt.Errorf("oci: cannot initialize OKE client")
 	}
 	vm.HTTPClient = c.HTTPClient
 	oke.HTTPClient = c.HTTPClient
 	res, err = collectRegional(ctx, cfg, vm, oke, res)
 	if err != nil {
-		return collect.Result{}, err
+		return collect.Result{}, ev, err
 	}
 	net, err := core.NewVirtualNetworkClientWithConfigurationProvider(p)
 	if err != nil {
-		return collect.Result{}, fmt.Errorf("oci: cannot initialize VCN client")
+		return collect.Result{}, ev, fmt.Errorf("oci: cannot initialize VCN client")
 	}
 	net.HTTPClient = c.HTTPClient
 	if err := observeNetwork(ctx, cfg, vm, net, &res); err != nil {
 		if ctx.Err() != nil {
-			return collect.Result{}, ctx.Err()
+			return collect.Result{}, ev, ctx.Err()
 		}
 		res.Partial = true
 		log.FromContext(ctx).Warn().Err(err).Str("family", "VCN reachability").Msg("OCI inventory incomplete")
 	}
-	return res, nil
+	pc, err := newPostureClients(p, h)
+	if err != nil {
+		return collect.Result{}, ev, err
+	}
+	if err := readPosture(ctx, cfg, pc, &res, &ev); err != nil {
+		return collect.Result{}, ev, err
+	}
+	return res, ev, nil
 }
 
 func same(s *string, v string) bool { return s != nil && *s == v }
@@ -136,6 +144,11 @@ func readBuckets(ctx context.Context, c objectstorage.ObjectStorageClient, cfg m
 			default:
 				return collect.Result{}, fmt.Errorf("oci: missing or unknown bucket public access type")
 			}
+			meta["kms_key_configured"] = cmkEncrypted(b.KmsKeyId)
+			switch b.Versioning {
+			case objectstorage.BucketVersioningEnabled, objectstorage.BucketVersioningSuspended, objectstorage.BucketVersioningDisabled:
+				meta["versioning"] = string(b.Versioning)
+			}
 			res.Assets = append(res.Assets, asset.Asset{ID: *b.Id, Name: *b.Name, Type: "oci_bucket", Provider: asset.ProviderOCI, AccountID: cfg["tenancy_id"], Region: cfg["region"], Metadata: meta, LastSeen: now, DiscoveredAt: now})
 		}
 		if list.OpcNextPage == nil {
@@ -169,15 +182,21 @@ func collectRegional(ctx context.Context, cfg map[string]string, vm core.Compute
 			continue
 		}
 		for _, row := range rows {
-			state := row.Metadata["lifecycle_state"]
-			if (row.Type == "oci_instance" && state == string(core.InstanceLifecycleStateTerminated)) || (row.Type == "oci_oke_cluster" && state == string(containerengine.ClusterLifecycleStateDeleted)) {
-				res.OCITerminal = append(res.OCITerminal, collect.TerminalAsset{ID: row.ID, AssetType: row.Type, Region: row.Region})
-				continue
-			}
-			res.Assets = append(res.Assets, row)
+			splitTerminal(&res, row)
 		}
 	}
 	return res, nil
+}
+
+// splitTerminal files a listed resource as inventory, or as terminal proof when
+// Oracle lists it in the final state collect.OCITerminalStates names for its
+// type.
+func splitTerminal(res *collect.Result, row asset.Asset) {
+	if row.Metadata["lifecycle_state"] == collect.OCITerminalStates[row.Type] {
+		res.OCITerminal = append(res.OCITerminal, collect.TerminalAsset{ID: row.ID, AssetType: row.Type, Region: row.Region})
+		return
+	}
+	res.Assets = append(res.Assets, row)
 }
 
 func instancePage(ctx context.Context, cfg map[string]string, vm core.ComputeClient, page *string) ([]asset.Asset, *string, error) {
@@ -202,6 +221,7 @@ func instancePage(ctx context.Context, cfg map[string]string, vm core.ComputeCli
 		if v.AvailabilityDomain != nil {
 			a.Metadata["availability_domain"] = *v.AvailabilityDomain
 		}
+		instancePosture(v, a.Metadata)
 		rows = append(rows, a)
 	}
 	return rows, r.OpcNextPage, nil
@@ -268,5 +288,25 @@ func readRegionalPages(load func(*string) ([]asset.Asset, *string, error)) ([]as
 		}
 		tokens[*next] = true
 		page = next
+	}
+}
+
+// instancePosture records the CIS compute settings the instance reports. A
+// setting the API leaves out stays absent: a shape without a platform
+// configuration has no secure boot to read.
+func instancePosture(v core.Instance, meta map[string]string) {
+	if v.InstanceOptions != nil && v.InstanceOptions.AreLegacyImdsEndpointsDisabled != nil {
+		meta["legacy_imds_disabled"] = strconv.FormatBool(*v.InstanceOptions.AreLegacyImdsEndpointsDisabled)
+	}
+	if v.PlatformConfig != nil && v.PlatformConfig.GetIsSecureBootEnabled() != nil {
+		meta["secure_boot_enabled"] = strconv.FormatBool(*v.PlatformConfig.GetIsSecureBootEnabled())
+	}
+	if lo := v.LaunchOptions; lo != nil {
+		switch {
+		case lo.IsEncryptionInTransitEnabled != nil:
+			meta["in_transit_encryption_enabled"] = strconv.FormatBool(*lo.IsEncryptionInTransitEnabled)
+		case lo.IsPvEncryptionInTransitEnabled != nil:
+			meta["in_transit_encryption_enabled"] = strconv.FormatBool(*lo.IsPvEncryptionInTransitEnabled)
+		}
 	}
 }

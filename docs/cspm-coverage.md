@@ -16,6 +16,7 @@ Vulngraph's posture checks mapped against public cloud benchmarks, control by co
 | CIS Google Cloud Platform Foundation Benchmark | 5.0.0 | 93 | 83 | 0 | 0 | 0 | 10 | 2026-10-10 (prowler gcp/cis_5.0_gcp.json) |
 | CIS Google Kubernetes Engine (GKE) Benchmark | 2.0.0 | 54 | 44 | 5 | 2 | 0 | 3 | 2026-10-10 (kube-bench cfg/gke-1.9.0, nearest published version 1.9.0) |
 | CIS Kubernetes Benchmark | 2.0.1 | 131 | 119 | 2 | 0 | 0 | 10 | 2026-10-10 (prowler kubernetes/cis_2.0.1_kubernetes.json) |
+| CIS Oracle Cloud Infrastructure Foundations Benchmark | 3.1.2 | 54 | 32 | 11 | 1 | 0 | 10 | 2026-12-08 (prowler oraclecloud/cis_3.1_oraclecloud.json) |
 
 ## Requirement frameworks
 
@@ -203,4 +204,38 @@ These Kubernetes checks skip fixed namespace lists, set in code and not configur
 **rbac**
 
 - `5.1.7` No subjects in the system:masters group — Flags RBAC bindings naming Group/system:masters (the bootstrap binding exempt). Membership itself is carried in client certificates: CSRs requesting O=system:masters need a certificates.k8s.io/v1 certificatesigningrequests list (not collected), and certificates minted offline from the CA stay invisible.
+
+
+## CIS Oracle Cloud Infrastructure Foundations Benchmark 3.1.2
+
+### Missing
+
+**iam**
+
+- `1.16` Credentials unused for 45 days are disabled — The IAM API reports no last-use time for API keys, auth tokens or secret keys. CIS derives programmatic use from audit-log searches, which Vulngraph does not run, and the console sign-in times that exist would miss that use.
+
+### Partial
+
+**asset-management**
+
+- `6.2` No resources are created in the root compartment — Counts the CIS families the collector reads: VCNs, instances, boot volumes, volumes, file systems and buckets. Autonomous databases, databases and DB systems are not inventoried, so a root compartment holding only those reads as clean.
+
+**iam**
+
+- `1.4` Password policy requires 14 characters or more — Reads the tenancy authentication policy: a minimum length below 14, and a policy that requires neither a numeric nor a special character, each raise a finding. Identity domain password policies, which the identity domains API serves per domain, are not read.
+- `1.7` MFA is enabled for users with a console password — Evaluates every IAM user whose console password capability is on and whose MFA is not activated, federated users included: the user object does not show that a federated user has no local console password. MFA enforced in an identity provider or identity domain sign-on policy is not readable here.
+
+**logging**
+
+- `4.1` Default tags are used on resources — Looks for an active tag default in the root compartment whose value is the principal name variable. The status of the tag definition behind the default, which the console view shows, is not read.
+- `4.8` Notification for VCN changes — A rule in any connected region satisfies it; per-region coverage is not required.
+- `4.9` Notification for route table changes — A rule in any connected region satisfies it; per-region coverage is not required.
+- `4.10` Notification for security list changes — A rule in any connected region satisfies it; per-region coverage is not required.
+- `4.11` Notification for network security group changes — A rule in any connected region satisfies it; per-region coverage is not required.
+- `4.12` Notification for network gateway changes — A rule in any connected region satisfies it; per-region coverage is not required. Covers DRG, DRG attachment, internet, local peering, NAT and service gateway events, including service gateway attach and detach.
+- `4.18` Notification for local user authentication — See 4.3. Requires the interactive login event in a rule in the root compartment with no other condition. A rule in any connected region satisfies it; which region emits sign-in events is not confirmed, so a rule in a region that does not receive them would read as met.
+
+**network**
+
+- `2.5` Default security lists restrict traffic except ICMP — Flags non-ICMP ingress from 0.0.0.0/0 or ::/0 on a VCN's default security list, and egress of all protocols to 0.0.0.0/0 or ::/0. Ingress from other non-VCN sources and egress for a single protocol are not evaluated.
 
