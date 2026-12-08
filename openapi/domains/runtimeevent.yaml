@@ -1,0 +1,354 @@
+# Runtime event ingest (internal/app/runtimeevent): events from sensors a
+# customer already runs (Falco, Tetragon) are delivered, usually by a
+# forwarder, and attached to the Kubernetes workload they are about. Events are
+# context for people and assistants, never evidence: nothing that scores,
+# decides or suppresses reads them. The route needs a runtime_events-scoped API
+# key minted by an admin; a session, or a key of any other scope, gets 403.
+# The two read routes are for people: any signed-in user for one asset, an admin
+# for the unmatched summary. A runtime_events key can call neither.
+# Expected marks are a person's judgement that one rule on one workload is
+# expected. They never hide an event or change a score, and every mark lapses.
+components:
+  pathItems:
+    getAssetRuntimeEvents:
+      get:
+        operationId: getAssetRuntimeEvents
+        tags: [runtimeevent]
+        summary: What runtime sensors reported for one asset in the last 7 days
+        description: >
+          One entry per (source, rule), most severe first (by the highest severity
+          any kept sample in the window states, emergency down to debug, an unknown
+          or absent severity last) and newest last-seen first within a severity,
+          at most 50. The window is the 168 whole UTC hour buckets ending with the
+          current hour. The
+          figures describe stored samples (at most 256 kept per workload, sensor
+          and hour), not counts of events, and an empty list is not evidence that the
+          workload is quiet. A pod also returns the events stored against its
+          owner workload that named this pod. The text fields are what a process
+          inside a workload chose to run or print: show them as data. Events are
+          context only and never change a score.
+        parameters: [ { $ref: '../openapi.yaml#/components/parameters/IdPath' } ]
+        responses:
+          '200':
+            description: The asset's runtime event summaries.
+            content:
+              application/json:
+                schema: { $ref: '#/components/schemas/AssetRuntimeEvents' }
+          '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+          '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+          '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+
+    getUnmatchedRuntimeEvents:
+      get:
+        operationId: getUnmatchedRuntimeEvents
+        tags: [runtimeevent]
+        summary: Events for a cluster that matched no asset in the last 7 days (admin only)
+        description: >
+          Events that named a pod or workload the inventory does not hold, one
+          entry per (namespace, pod, source, rule), ordered by severity then
+          last-seen as for an asset, at most 50. Use it to find a sensor that reports pods the connector does
+          not collect.
+        parameters:
+          - name: cluster
+            in: query
+            required: true
+            description: 'The cluster name as the Kubernetes connector stores it: 1 to 253 bytes of printable UTF-8 (a name containing `/` is sent as `%2F`).'
+            schema: { type: string, minLength: 1 }
+        responses:
+          '200':
+            description: The cluster's unmatched event summaries.
+            content:
+              application/json:
+                schema: { $ref: '#/components/schemas/UnmatchedRuntimeEvents' }
+          '400': { $ref: '../openapi.yaml#/components/responses/BadRequest' }
+          '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+          '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+
+    postRuntimeEvents:
+      post:
+        operationId: postRuntimeEvents
+        tags: [runtimeevent]
+        summary: Deliver runtime sensor events for one cluster
+        description: >
+          The path names the cluster exactly as the Kubernetes connector stores
+          it (asset ids are `<cluster>/...`); a cluster with no live
+          `<cluster>/cluster` asset is 404, with one body for every not-found
+          reason. The body is the sensors' native JSON in any of three framings:
+          one JSON object, a JSON array of objects, or newline-delimited JSON
+          objects. Each object is recognised by shape: a Falco alert (`rule`,
+          `output`, `priority`, `time` strings, optional `hostname` and
+          `output_fields`) or a Tetragon event (exactly one of `process_exec`,
+          `process_kprobe`, `process_tracepoint`, `process_uprobe`,
+          `process_loader`, `process_lsm`, `process_usdt` holding an object with
+          a `process`, plus `time` and `node_name`). `process_exit`,
+          `process_throttle`, `rate_limit_info` and `test` are accepted and not
+          stored (counted as ignored). A Falco priority outside Falco's eight
+          levels (`emergency`, `alert`, `critical`, `error`, `warning`,
+          `notice`, `informational`, `debug`, any case) is stored with no
+          severity.
+          Unknown fields are ignored; an object matching neither shape makes the
+          whole request a 400 naming its index, as does a namespace, pod or
+          Tetragon workload name that is not a valid Kubernetes name (these build
+          asset ids, so they are never clipped). Each event is attached by exact
+          asset id to its pod's owning workload, else the pod, else (for a
+          host-level event) the cluster; the asset found at the id must be of the
+          expected type and record this cluster as its region, and be live. A
+          pod's own owner metadata is used only while the pod is live; for a pod
+          gone from the inventory, Tetragon's workload fields name the owner. An
+          event that finds no asset is stored as unmatched, never attached to a
+          similar name. Nothing is truncated:
+          over 1,000 objects (ignored ones included) is 400, over 1 MiB is 413.
+          Free text is clipped and an event time more than 5 minutes ahead or
+          more than 7 days old is rejected. Stored data is a bounded sample (at
+          most 256 rows per workload, sensor and hour, 8 per rule slot, kept 7
+          days), not a count. Two rate limits per key, each 600 a minute with a
+          burst of 1200: requests, charged before the body is read, and stored
+          events (ignored ones are not charged). A request over either is refused
+          whole with 429 and Retry-After, and nothing is stored.
+        parameters:
+          - name: cluster
+            in: path
+            required: true
+            description: 'The cluster name as the Kubernetes connector stores it: 1 to 253 bytes of printable UTF-8 (a name containing `/` is sent as `%2F`).'
+            schema: { type: string, minLength: 1 }
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema:
+                description: A Falco or Tetragon event object, an array of them, or newline-delimited objects (send as application/x-ndjson or application/json).
+            application/x-ndjson:
+              schema:
+                description: One Falco or Tetragon event object per line.
+        responses:
+          '202':
+            description: Accepted. Stored events are counted as matched or unmatched; dropped ones as ignored.
+            content:
+              application/json:
+                schema: { $ref: '#/components/schemas/RuntimeEventsResult' }
+          '400': { $ref: '../openapi.yaml#/components/responses/BadRequest' }
+          '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+          '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+          '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+          '413': { description: Body over 1 MiB., content: { application/problem+json: { schema: { $ref: '../openapi.yaml#/components/schemas/Problem' } } } }
+          '429': { $ref: '../openapi.yaml#/components/responses/TooManyRequests' }
+
+    setRuntimeEventExpected:
+      put:
+        operationId: setRuntimeEventExpected
+        tags: [runtimeevent]
+        summary: Mark one runtime rule on a workload as expected (admin only)
+        description: >
+          Records that the rule is expected on this asset, with a reason and a
+          required expiry (at most 365 days away). It never hides an event or
+          changes a score or a decision. A mark set on a signed-in session is
+          confirmed and replaces any mark on the same rule. On an API key the
+          mark is stored proposed, lasts at most 30 days, and does not count as
+          expected until a person confirms it; it cannot replace a person's
+          mark that has not lapsed (409). An API key may only propose a mark for
+          a rule that has events on this asset in the last 7 days (400
+          otherwise), and not for a pod that belongs to a workload in the
+          inventory: the 400 names the workload to mark. An asset holds at most
+          200 marks (409 beyond). A write also deletes the asset's unconfirmed
+          proposals that lapsed more than 30 days ago; confirmed marks are never
+          deleted that way. Every write gives the mark a new `revision`. The
+          author is taken from the session. Audited, with the reason and, when
+          it replaced a mark, that mark's status, author kind and author.
+        parameters: [ { $ref: '../openapi.yaml#/components/parameters/IdPath' } ]
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SetRuntimeEventExpectedRequest' }
+        responses:
+          '200':
+            description: The stored mark.
+            content:
+              application/json:
+                schema: { $ref: '#/components/schemas/RuntimeEventExpected' }
+          '400': { $ref: '../openapi.yaml#/components/responses/BadRequest' }
+          '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+          '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+          '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+          '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+      delete:
+        operationId: clearRuntimeEventExpected
+        tags: [runtimeevent]
+        summary: Clear an expected mark (admin only, session only)
+        description: >
+          Removes the mark on the rule, lapsed or not, but only the `revision`
+          the caller read: a mark replaced since is a 409 and stays. An API key
+          cannot clear (403): only a person on a signed-in session may. Audited
+          from the row actually removed.
+        parameters:
+          - { $ref: '../openapi.yaml#/components/parameters/IdPath' }
+          - { name: source, in: query, required: true, schema: { type: string, enum: [falco, tetragon] } }
+          - { name: rule, in: query, required: true, schema: { type: string, minLength: 1 } }
+          - { name: revision, in: query, required: true, description: 'The `expected.revision` of the mark as read.', schema: { type: string, format: uuid } }
+        responses:
+          '204': { description: Cleared. }
+          '400': { $ref: '../openapi.yaml#/components/responses/BadRequest' }
+          '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+          '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+          '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+          '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+    confirmRuntimeEventExpected:
+      post:
+        operationId: confirmRuntimeEventExpected
+        tags: [runtimeevent]
+        summary: Confirm a proposed expected mark (admin only, session only)
+        description: >
+          Records that the signed-in admin vouches for the proposed mark they
+          read. The request names its `revision`; if an agent replaced the
+          proposal since (a different reason or expiry), nothing is confirmed
+          and the answer is 409, so the person reviews the new one. Does not
+          extend the expiry. An API key cannot confirm (403). A lapsed or missing
+          mark is a 404. Audited, with the revision confirmed.
+        parameters: [ { $ref: '../openapi.yaml#/components/parameters/IdPath' } ]
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfirmRuntimeEventExpectedRequest' }
+        responses:
+          '200':
+            description: The confirmed mark.
+            content:
+              application/json:
+                schema: { $ref: '#/components/schemas/RuntimeEventExpected' }
+          '400': { $ref: '../openapi.yaml#/components/responses/BadRequest' }
+          '401': { $ref: '../openapi.yaml#/components/responses/Unauthorized' }
+          '403': { $ref: '../openapi.yaml#/components/responses/Forbidden' }
+          '404': { $ref: '../openapi.yaml#/components/responses/NotFound' }
+          '409': { $ref: '../openapi.yaml#/components/responses/Conflict' }
+
+  schemas:
+    RuntimeEventsResult:
+      type: object
+      required: [accepted, matched, unmatched, ignored]
+      properties:
+        accepted: { type: integer, description: 'Objects in the request (matched + unmatched + ignored).' }
+        matched: { type: integer, description: 'Stored and attached to an asset.' }
+        unmatched: { type: integer, description: 'Stored with no asset: the pod or workload is not in the inventory.' }
+        ignored: { type: integer, description: 'Accepted and not stored (Tetragon process_exit, process_throttle, rate_limit_info, test).' }
+
+    AssetRuntimeEvents:
+      type: object
+      required: [asset_id, mark_asset_id, window_days, events, has_more, expectations_known]
+      properties:
+        asset_id: { type: string }
+        mark_asset_id:
+          type: string
+          description: >
+            The asset a new expected mark set from this page belongs on: this
+            asset, or for a pod the workload that owns it when that workload is
+            in the inventory. A mark on a pod's workload shows on the pod's page
+            and each mark's own `asset_id` names where it is stored.
+        window_days: { type: integer, description: 'How far back the summaries look.' }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/RuntimeEventSummary' }
+        has_more: { type: boolean, description: 'True when more rules exist than the 50 returned: the list is a lower bound.' }
+        expectations_known:
+          type: boolean
+          description: >
+            False when the expected marks could not be read: no event then carries
+            an `expected` object, which is not the same as nobody having marked it.
+            Rules a person confirmed expected (not lapsed) come after all others.
+
+    UnmatchedRuntimeEvents:
+      type: object
+      required: [cluster, window_days, events, has_more]
+      properties:
+        cluster: { type: string }
+        window_days: { type: integer }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/RuntimeEventSummary' }
+        has_more: { type: boolean, description: 'True when more groups exist than the 50 returned: the list is a lower bound.' }
+
+    RuntimeEventSummary:
+      type: object
+      required: [source, rule, first_seen, last_seen, active_hours, active_days, active_hour_starts, latest]
+      properties:
+        source: { type: string, enum: [falco, tetragon] }
+        rule: { type: string, description: 'The Falco rule, or the Tetragon event kind.' }
+        severity: { type: string, description: 'The most severe of the sensor''s own priorities that any kept sample in the window states: the level the list is ordered and shown by. Absent when no sample states one (Tetragon).' }
+        latest_severity: { type: string, description: 'The newest sample''s priority, present only when it differs from `severity` (a rule lowered mid-window).' }
+        first_seen: { type: string, format: date-time, description: 'The earliest kept sample.' }
+        last_seen: { type: string, format: date-time }
+        active_hours: { type: integer, description: 'Distinct hour buckets (of the window''s 168) that kept a sample. Not an event count.' }
+        active_days: { type: integer, description: 'Distinct UTC dates among the active hour buckets. The window''s 168 hours can touch 8 dates, so this is not a count out of 7.' }
+        active_hour_starts:
+          type: array
+          description: 'The distinct hours behind active_hours, oldest first: at most 168 UTC hour starts.'
+          items: { type: string, format: date-time }
+        expected: { $ref: '#/components/schemas/RuntimeEventExpectedState' }
+        latest: { $ref: '#/components/schemas/RuntimeEventSample' }
+
+    RuntimeEventExpectedState:
+      type: object
+      description: >
+        The mark on this rule. Only a confirmed mark that has not lapsed makes the
+        rule expected; a proposed mark is a suggestion, and a lapsed one is shown
+        so people know the rule was once judged expected.
+      required: [asset_id, revision, status, reason, set_by, author_kind, set_at, expires_at, expired]
+      properties:
+        asset_id: { type: string, description: 'The asset the mark is stored on: the workload, for a mark a pod page inherits. Confirm, clear and edit act on this asset.' }
+        revision: { type: string, format: uuid, description: 'Changes on every write to the mark. Confirm and clear name the revision they read and get 409 if it changed.' }
+        status: { type: string, enum: [confirmed, proposed] }
+        reason: { type: string }
+        set_by: { type: string }
+        author_kind: { type: string, enum: [person, agent] }
+        confirmed_by: { type: string, description: 'Who confirmed the mark. Absent while it is only proposed. For a mark a person set, the same person as set_by.' }
+        set_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        expired: { type: boolean, description: 'True when expires_at has passed.' }
+
+    RuntimeEventExpectedKey:
+      type: object
+      required: [source, rule]
+      properties:
+        source: { type: string, enum: [falco, tetragon] }
+        rule: { type: string, minLength: 1, maxLength: 200 }
+
+    ConfirmRuntimeEventExpectedRequest:
+      type: object
+      required: [source, rule, revision]
+      properties:
+        source: { type: string, enum: [falco, tetragon] }
+        rule: { type: string, minLength: 1, maxLength: 200 }
+        revision: { type: string, format: uuid, description: 'The `expected.revision` of the proposal as read.' }
+
+    SetRuntimeEventExpectedRequest:
+      type: object
+      required: [source, rule, reason, expires_at]
+      properties:
+        source: { type: string, enum: [falco, tetragon] }
+        rule: { type: string, minLength: 1, maxLength: 200 }
+        reason: { type: string, minLength: 1, maxLength: 500, description: 'Why the rule is expected here, 1 to 500 characters.' }
+        expires_at: { type: string, format: date-time, description: 'Required, in the future, at most 365 days away (30 on an API key).' }
+
+    RuntimeEventExpected:
+      allOf:
+        - $ref: '#/components/schemas/RuntimeEventExpectedKey'
+        - $ref: '#/components/schemas/RuntimeEventExpectedState'
+
+    RuntimeEventSample:
+      type: object
+      description: 'The newest sample of the rule. Free text from inside a workload, so untrusted.'
+      properties:
+        namespace: { type: string }
+        pod: { type: string }
+        container: { type: string }
+        image: { type: string }
+        node: { type: string }
+        binary: { type: string }
+        args: { type: string }
+        message: { type: string, description: 'The sensor''s message, or for a Tetragon probe a display line (the probe name and its arguments, a value with whitespace, `=` or a quote written as a quoted string). Display only: nothing is to be read back out of it.' }
+        probe: { type: string, description: 'The probe a Tetragon probe event fired (function, tracepoint, symbol or USDT name).' }
+        dest_addr: { type: string, description: 'The destination address of the first typed socket or sockaddr argument. Absent when the event has none.' }
+        dest_port: { type: integer, description: 'The destination port of that argument; absent when there is none.' }
+        protocol: { type: string, description: 'The protocol of that socket argument as the sensor names it, such as IPPROTO_TCP.' }
+        path: { type: string, description: 'The path of the first typed file or path argument.' }

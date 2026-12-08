@@ -27,6 +27,19 @@ const AuditActionDiskScanChange = "connector.disk_scan_change"
 // snapshots, and in create_snapshots mode create and delete tagged ones).
 const DiskScanConfirmation = "I accept the snapshot cost and the snapshot permissions"
 
+// DiskScanConfirmationDemo is the sentence for the demo connector, which reads
+// a disk image bundled with Vulngraph and touches no cloud account.
+const DiskScanConfirmationDemo = "I accept scanning the bundled demo disk image"
+
+// DiskScanConfirmationFor returns the sentence an admin must type to enable
+// disk scanning on a connector of type t.
+func DiskScanConfirmationFor(t Type) string {
+	if t == TypeDemo {
+		return DiskScanConfirmationDemo
+	}
+	return DiskScanConfirmation
+}
+
 var (
 	// ErrDiskScanForbidden: the actor is not an admin signed in as a person.
 	ErrDiskScanForbidden = errors.New("connector: disk scan can be changed only by an admin session")
@@ -70,12 +83,20 @@ var diskScanRoleKeys = map[Type]struct {
 	TypeAWS:   {ConfigDiskScanRoleARN, []string{"role_arn", "readonly_role_arn", "execute_role_arn"}},
 	TypeAzure: {ConfigDiskScanClientID, []string{"client_id", "execute_client_id"}},
 	TypeGCP:   {ConfigDiskScanServiceAccount, []string{"execute_service_account"}},
+	// The demo connector has no principal: it reads a bundled disk image.
+	TypeDemo: {},
 }
 
 // DiskScanSupported reports whether the connector type can have disk scanning.
 func DiskScanSupported(t Type) bool {
 	_, ok := diskScanRoleKeys[t]
 	return ok
+}
+
+// DiskScanModeSupported reports whether the connector type can be set to mode.
+// The demo connector reads a bundled image, so it never creates snapshots.
+func DiskScanModeSupported(t Type, mode diskscan.DiskScanMode) bool {
+	return DiskScanSupported(t) && (t != TypeDemo || mode != diskscan.DiskScanModeCreateSnapshots)
 }
 
 // DiskScanRoles returns the disk-scan role identifier from a connector's

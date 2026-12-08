@@ -11,6 +11,8 @@ import {
   type RemediationPolicy,
   type UpdatePolicyPayload,
   type AssetDiskScan,
+  type AssetRuntimeEvents,
+  type RuntimeEventExpected,
   type AssetPage,
   type AssetSummary,
   type BlastRadius,
@@ -776,6 +778,74 @@ export function useAssetDiskScan(id: string, enabled: boolean) {
     queryKey: ["asset", id, "disk-scan"],
     queryFn: () => api.get<AssetDiskScan>(`/api/assets/${encodeURIComponent(id)}/disk-scan`),
     enabled: enabled && !!id,
+  });
+}
+
+// useAssetRuntimeEvents reads what a runtime sensor reported for an asset over
+// the last 7 days. The rows are samples, not counts, and never change a score.
+export function useAssetRuntimeEvents(id: string) {
+  return useQuery({
+    queryKey: ["asset", id, "runtime-events"],
+    queryFn: () => api.get<AssetRuntimeEvents>(`/api/assets/${encodeURIComponent(id)}/runtime-events`),
+    enabled: !!id,
+  });
+}
+
+// Marks are stored on a workload and shown on its pods' pages too, so a write
+// refreshes every cached runtime events read, not only the page being viewed.
+function invalidateRuntimeEvents(qc: ReturnType<typeof useQueryClient>) {
+  return qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "asset" && q.queryKey[2] === "runtime-events" });
+}
+
+const expectedPath = (assetId: string) => `/api/assets/${encodeURIComponent(assetId)}/runtime-events/expected`;
+
+// useSetRuntimeExpected marks one runtime rule on a workload expected. assetId
+// is the asset the mark is stored on (the page's mark_asset_id for a new mark,
+// the mark's own asset_id when editing one); expiresAt (RFC 3339) is required
+// by the API.
+export function useSetRuntimeExpected() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (m: { assetId: string; source: string; rule: string; reason: string; expiresAt: string }) =>
+      api.put<RuntimeEventExpected>(expectedPath(m.assetId), {
+        source: m.source,
+        rule: m.rule,
+        reason: m.reason,
+        expires_at: m.expiresAt,
+      }),
+    onSuccess: () => invalidateRuntimeEvents(qc),
+  });
+}
+
+// A mark's identity as the person read it: the asset it is stored on and its
+// revision. The server refuses (409) a mark that changed since.
+export type RuntimeExpectedTarget = { assetId: string; source: string; rule: string; revision: string };
+
+// useConfirmRuntimeExpected confirms the agent's proposal the person read. A
+// 409 means it changed: the reads refresh so the new proposal shows.
+export function useConfirmRuntimeExpected() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (m: RuntimeExpectedTarget) =>
+      api.post<RuntimeEventExpected>(`${expectedPath(m.assetId)}/confirm`, {
+        source: m.source,
+        rule: m.rule,
+        revision: m.revision,
+      }),
+    onSettled: () => invalidateRuntimeEvents(qc),
+  });
+}
+
+// useClearRuntimeExpected removes the mark the person read, whether confirmed,
+// proposed or lapsed. A 409 means it changed since.
+export function useClearRuntimeExpected() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (m: RuntimeExpectedTarget) =>
+      api.del<void>(
+        `${expectedPath(m.assetId)}?source=${encodeURIComponent(m.source)}&rule=${encodeURIComponent(m.rule)}&revision=${encodeURIComponent(m.revision)}`,
+      ),
+    onSettled: () => invalidateRuntimeEvents(qc),
   });
 }
 

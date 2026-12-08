@@ -9,6 +9,40 @@ contain breaking changes; they are called out in its entry.
 
 ### Added
 
+- `investigate_resource` on a Kubernetes workload (Deployment, StatefulSet, DaemonSet, Job) returns a
+  `workload` section: its internet exposure (`confirmed`, `possible` or `none`, with the routes and their
+  tier, read from the edges on the workload, its pods and the ingresses and services leading to it; not
+  measured when a read was cut short), its pods (`pods_total`, `pods_truncated`), and the findings on its
+  images' packages (a lower bound when pods or the reach were cut); its blast radius is what its pods reach, including their service
+  account's permissions. Before, a workload's own row had no outgoing edges, so its blast radius read as a
+  known zero. The assistant's guidance for a runtime signal uses these to say what the graph adds for the
+  workload, and recommends marking a rule expected only when a confirmed note or history explains it and
+  no other signal on the workload in the window makes a benign reading doubtful.
+- Runtime events from sensors you already run. A `runtime_events` API key scope (admin-only,
+  refused everywhere else) lets a forwarder POST Falco alerts or Tetragon events, as one object,
+  an array or newline-delimited JSON, to `POST /api/runtime-events/{cluster}`. Each event attaches
+  by exact id to its owner workload, else its pod, else (host-level) the cluster; one that finds no
+  asset is stored as unmatched. At most 256 samples are kept per workload, sensor and hour for 7 days.
+  Kubernetes asset pages show them, `investigate_resource` returns them as `runtime_events` and
+  `runtime_events_known`, and the API has `GET /api/assets/{id}/runtime-events` and an admin
+  `GET /api/runtime-events/unmatched`. They are context only and never change a score, a decision
+  or a suppression ([runtime events](docs/runtime-events.md)). Rules are ordered by severity
+  (emergency down to debug, no severity last), then by last seen, in the page, the API, the
+  investigation and the chat. A Tetragon probe event's message says what the probe saw, such as
+  `tcp_connect daddr=203.0.113.9 dport=80`. The page shows the first three rules with a "Show all"
+  button. Each rule is a card with a severity accent and badge, what happened in words (a Tetragon
+  connection or file probe, a Falco message without its time and priority prefix), the command line,
+  pod, container, image and node chips, last seen, and a strip of the hours it was active over the
+  7 days (`active_hour_starts` in the asset's `runtime-events` response). A "Details" button lists
+  every field of the sample and the raw message. The header counts rules by severity.
+- Runtime signals: "seen before", "mark as expected" and "Ask AI". Each rule on a workload's
+  Runtime events section says on how many of the last 7 days it was seen (`active_days`) and when it
+  was first seen. An admin can mark a rule expected for one workload with a reason and an expiry
+  (`PUT`, `POST .../confirm` and `DELETE /api/assets/{id}/runtime-events/expected`); a mark from an API
+  key or the MCP `mark_runtime_event_expected` tool is stored proposed for a person to confirm. Confirmed,
+  unexpired marks sort last and are carried, with `expectations_known`, in the response, the
+  investigation and the chat. Marks never hide events or change a score. "Ask AI" on a card opens the
+  chat about that signal, and the assistant is told how to report one.
 - Notes: short free-text context on an asset or a finding, such as "this bucket is public on
   purpose". Every note expires (at most 365 days; an agent's at most 30), a subject holds at most
   20, and an agent's note is stored proposed and shown as unconfirmed until an admin confirms it.
@@ -48,6 +82,26 @@ contain breaking changes; they are called out in its entry.
 
 ### Fixed
 
+- Expected marks: confirm, dismiss and clear name the mark's revision and are refused with 409 if it
+  changed since it was read. Marks carry their own asset id, and a pod's page sets new marks on its
+  workload. An agent may suggest a mark only for a rule that has events on the asset, and not for a
+  pod that belongs to a workload. An asset holds at most 200 marks.
+- A runtime rule shows and sorts by its highest severity in the window. A probe card states only
+  typed destination and path fields, so text inside an argument cannot pose as one. A delayed event
+  whose pod id, owner or creation time conflicts with the inventory stays unmatched, and a rule name
+  over 200 bytes is rejected.
+- The asset page's Blast radius panel on a Kubernetes workload (Deployment, StatefulSet, DaemonSet, Job)
+  showed "Isolated" because the workload row has no outgoing edges. "Can reach" now shows what the
+  workload's pods reach, says "Through its N pods", and shows an error when the pods cannot be read
+  instead of an empty result. `GET /api/assets/{id}/blast-radius` returns `via_pods` for these walks and
+  `503` when they cannot be measured. "Reached by" is unchanged, and so is the blast radius that scoring
+  and decisions use.
+- A person can edit an agent's suggested "expected" mark: "Edit and mark expected" on the suggestion opens
+  the mark form with the agent's reason and expiry, and saving stores the admin's own confirmed mark. A
+  confirmed suggestion now shows both who suggested and who confirmed it, and the `expected` object in
+  `GET /api/assets/{id}/runtime-events` carries `confirmed_by`.
+- The asset page header names Kubernetes types in full (Deployment, StatefulSet, DaemonSet, Job, Pod,
+  Cluster, Namespace, Service account) instead of "Deploy" or the raw type id.
 - Finding explanations distinguish modeled internet paths from confirmed direct public access.
   Context responses expose incomplete peer evidence, and adjudication labels unavailable graph witnesses.
 

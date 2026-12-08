@@ -35,6 +35,18 @@ limits are in [capabilities](capabilities.md).
   for up to 48 hours beside the new claim. The claim is stored in ClickHouse only
   (`graph_edges`, with its `basis` and `confidence`): it is not loaded into the graph
   engine, so graph exploration, Cypher and the asset page do not show it.
+- **A Kubernetes workload's investigation walks at most 5 of its pods.** Its blast radius is the union
+  of what those pods reach (the 5 lowest pod ids), and `pods_total` and `pods_truncated` say when more
+  exist; the reach and the image findings are then a lower bound. Pods are found by owner in the
+  workload's namespace, up to 1,000 pods read; a larger namespace leaves the reach unknown.
+- **A workload's internet exposure checks the edges of the workload, its walked pods and up to 10
+  ingresses and services leading to it.** Only `exposed_to_internet` edges count, graded
+  `confirmed` or `possible`; NetworkPolicy, mesh policy, and routes through other kinds (a gateway or
+  an unselected Service) are not considered. A cut walk, unwalked pods or unchecked routes leave
+  `exposure_known` false, and `none` is stated only when every read completed.
+- **A workload's image findings read at most 500 packages.** A larger set is reported not measured;
+  a partial reach makes the count a lower bound (`image_findings_count_at_least`). The bundle lists
+  the 5 highest scored, each with its suppression standing, and the total counts suppressed findings.
 - **Graph capacity depends on the workload.** The production correlator uses bounded
   source replay and output rather than the former 600,000-asset refusal. A million-asset
   mixed/native run passes its recorded checks, but uses swap and does not establish every
@@ -84,6 +96,44 @@ limits are in [capabilities](capabilities.md).
   with that id exists.
 - **Expired notes stay in the database until an admin deletes them.** Reads skip them, so they
   are invisible and do not count toward the 20-note limit, but nothing purges them.
+- **Runtime events are samples, not counts.** At most 256 sample rows are kept per workload,
+  sensor and hour (8 per rule slot, 32 slots), for 7 days, so a summary gives first and last sampled
+  and the distinct hours sampled, never how often a rule fired, and an asset with no events is not
+  evidence that its workload is quiet ([runtime events](runtime-events.md)).
+- **A runtime events list is capped at 50 rules.** When more exist the REST response says
+  `has_more` and the page says so; an investigation carries the 20 most recently seen rules and
+  `runtime_events_count_at_least`. The count is then a lower bound, never a total.
+- **Host-level runtime events attach to the cluster asset, not to a node.** Vulngraph has no node
+  asset for them to attach to.
+- **A runtime event for a pod the graph does not hold is unmatched.** It is stored with no asset and
+  listed for an admin at `GET /api/runtime-events/unmatched`, not shown on any asset page. A pod
+  deleted before its event arrives is unmatched unless Tetragon names its workload.
+- **Falco's own HTTP output cannot deliver events directly.** It cannot send an `Authorization`
+  header, and Tetragon cannot push over HTTP, so both need a forwarder that can POST JSON with a
+  bearer token.
+- **An expected mark lapses and covers one rule on one workload.** It lasts at most 365 days (30
+  for an agent's proposal), is not shared between workloads or sensors, and does not stop the rule
+  being stored or shown. A pod shows the marks set on itself and on its owner workload. Marks that
+  cannot be read leave every rule unmarked and the page says so. A list holds at most 50 rules, and
+  an investigation carries the first 20 and the chat the first five, with expected rules last, so
+  a marked rule can fall outside what the assistant sees.
+- **`active_days` counts sampled days.** It is the number of distinct UTC dates among the window's
+  168 hour buckets that kept at least one sampled hour. The window can touch 8 dates, and it is not
+  a count of events, so a quiet-looking rule is not a rare one.
+- **A mark on a workload covers all its pods.** A pod's page sets new marks on its workload. A
+  person who needs a pod-only mark sets it on the pod through the API. A pod whose workload is not
+  in the inventory takes only its own marks.
+- **An agent can suggest a mark only for a rule that has produced an event on that asset**, and not
+  for a pod that belongs to a workload. An asset holds at most 200 marks.
+- **Expired confirmed marks are kept.** Only unconfirmed suggestions that expired more than 30 days
+  ago are deleted, and only when that asset's marks are next written.
+- **Typed probe facts exist for Tetragon probe events only.** A Falco card shows the sensor's
+  message.
+- **The assistant's runtime-signal answer is a model's.** It is told what to report and never to
+  recommend marking a critical, alert or emergency rule expected on recurrence alone, but a model can
+  ignore its instructions or misread the data; a person decides.
+- **Runtime events do not feed scoring.** They never change a risk score, a decision or a
+  suppression; Vulngraph does not use "this process ran" as evidence.
 
 ## Resolved engine limitation
 

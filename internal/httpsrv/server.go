@@ -36,6 +36,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/pkginv"
 	"github.com/vulngraph/vulngraph/internal/app/policy"
 	"github.com/vulngraph/vulngraph/internal/app/respond"
+	"github.com/vulngraph/vulngraph/internal/app/runtimeevent"
 	"github.com/vulngraph/vulngraph/internal/app/savedquery"
 	"github.com/vulngraph/vulngraph/internal/app/suppress"
 	"github.com/vulngraph/vulngraph/internal/app/webhook"
@@ -76,6 +77,9 @@ type Handlers struct {
 	// PkgInv takes package inventories from a customer's own agent
 	// (inventory-scoped API keys only); nil skips registration.
 	PkgInv *pkginv.Handler
+	// RuntimeEvents takes Falco and Tetragon events a customer's forwarder
+	// delivers (runtime_events-scoped API keys only); nil skips registration.
+	RuntimeEvents *runtimeevent.Handler
 	// DiskScan serves agentless disk-scan results and the per-connector opt-in;
 	// nil skips registration.
 	DiskScan   *diskscan.Handler
@@ -103,6 +107,12 @@ func middleware(mux http.Handler, sec SecurityConfig) http.Handler {
 
 // New wires all routes and returns a server ready to ListenAndServe.
 func New(addr string, h Handlers) *http.Server {
+	return newServer(addr, middleware(newMux(h), h.Security))
+}
+
+// newMux registers every route. It is separate from New so a test can ask the
+// route table which pattern serves a request.
+func newMux(h Handlers) *http.ServeMux {
 	authH := h.Auth
 	mux := http.NewServeMux()
 
@@ -122,7 +132,7 @@ func New(addr string, h Handlers) *http.Server {
 	// Guard all handler registrations so New() works with a zero-value Handlers
 	// (used by TestHealthz and other tests that only exercise /healthz).
 	if authH == nil {
-		return newServer(addr, middleware(mux, h.Security))
+		return mux
 	}
 
 	// LLM-backed routes spend model tokens on every call; budget them per user.
@@ -170,6 +180,22 @@ func New(addr string, h Handlers) *http.Server {
 	if h.PkgInv != nil {
 		mux.HandleFunc("PUT /api/assets/{id}/package-inventory", authH.RequireAuth(auth.RequireRole(auth.RoleViewer, h.PkgInv.PutForAsset)))
 		mux.HandleFunc("PUT /api/package-inventory", authH.RequireAuth(auth.RequireRole(auth.RoleViewer, h.PkgInv.Put)))
+	}
+	// Runtime events from a customer's own sensors, through a forwarder. Same
+	// shape as the package-inventory routes: the key maps to viewer, the handler
+	// requires the runtime_events scope itself. The two reads are for people: any
+	// signed-in user for one asset, an admin for the unmatched summary; a
+	// runtime_events key is refused on both by its route allowlist.
+	if h.RuntimeEvents != nil {
+		mux.HandleFunc("POST /api/runtime-events/{cluster}", authH.RequireAuth(auth.RequireRole(auth.RoleViewer, h.RuntimeEvents.Post)))
+		mux.HandleFunc("GET /api/assets/{id}/runtime-events", authH.RequireAuth(h.RuntimeEvents.GetAsset))
+		mux.HandleFunc("GET /api/runtime-events/unmatched", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.RuntimeEvents.GetUnmatched)))
+		// Expected marks are a person's judgement of a rule on one workload, like a
+		// note: an admin sets one (an API key's is stored proposed) and only a
+		// session confirms or clears.
+		mux.HandleFunc("PUT /api/assets/{id}/runtime-events/expected", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.RuntimeEvents.SetExpected)))
+		mux.HandleFunc("POST /api/assets/{id}/runtime-events/expected/confirm", authH.RequireAuth(authH.RequireSession(auth.RequireRole(auth.RoleAdmin, h.RuntimeEvents.ConfirmExpected))))
+		mux.HandleFunc("DELETE /api/assets/{id}/runtime-events/expected", authH.RequireAuth(authH.RequireSession(auth.RequireRole(auth.RoleAdmin, h.RuntimeEvents.ClearExpected))))
 	}
 	// Disk scan: reads for any role; the opt-in is the standing approval for
 	// reading (and creating) VM snapshots, so it is session-only and admin-only.
@@ -379,7 +405,7 @@ func New(addr string, h Handlers) *http.Server {
 		mux.HandleFunc("GET /api/cost/status", authH.RequireAuth(h.CostData.Status))
 	}
 
-	return newServer(addr, middleware(mux, h.Security))
+	return mux
 }
 
 func newServer(addr string, h http.Handler) *http.Server {

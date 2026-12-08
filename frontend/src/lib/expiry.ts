@@ -19,6 +19,11 @@ function addDays(now: Date, days: number): Date {
   return d;
 }
 
+// expiryAfterDays is the picker value n days from now.
+export function expiryAfterDays(days: number, now: Date = new Date()): string {
+  return localDate(addDays(now, days));
+}
+
 // expiryBounds are the picker's default, min (tomorrow) and max (a year out).
 export function expiryBounds(now: Date = new Date()) {
   return {
@@ -26,6 +31,14 @@ export function expiryBounds(now: Date = new Date()) {
     min: localDate(addDays(now, 1)),
     max: localDate(addDays(now, MAX_SUPPRESSION_DAYS)),
   };
+}
+
+// expiryFromISO is the picker value for an existing expiry, moved into the
+// picker's range (tomorrow to a year out) so it can be saved as it stands.
+export function expiryFromISO(iso: string, now: Date = new Date()): string {
+  const { min, max } = expiryBounds(now);
+  const date = localDate(new Date(iso));
+  return date < min ? min : date > max ? max : date;
 }
 
 // expiryToISO turns a picked date into the end of that day in the browser's

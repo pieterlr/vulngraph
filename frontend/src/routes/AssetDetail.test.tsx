@@ -4,6 +4,7 @@ import { expect, test } from "vitest";
 import { server } from "../test/setup";
 import { meHandler } from "../test/handlers";
 import { renderApp } from "../test/render";
+import { headerTypeLabel, typeMetaFor } from "../lib/assetMeta";
 
 const asset = {
   id: "i-1",
@@ -85,6 +86,18 @@ test("disk scan panel: a scanned volume shows its source, time and package count
   expect(within(panel).getByText(/observed/)).toBeInTheDocument();
 });
 
+test("disk scan panel: a demo volume says a bundled image was read, never a snapshot", async () => {
+  diskScanAsset({
+    asset_id: "i-1", state: "scanned",
+    volumes: [{ volume_ref: "demo-image-debian12", snapshot_source: "bundled_image", encrypted: false, inventory_known: true, cve_matchable_known: true, package_count: 4, observed_at: "2026-06-10T00:00:00Z" }],
+  });
+  renderApp("/investigate/assets/i-1");
+
+  const panel = await screen.findByRole("region", { name: "Disk scan" });
+  expect(within(panel).getByText(/4 packages read from a bundled demo disk image/)).toBeInTheDocument();
+  expect(within(panel).queryByText(/snapshot/)).not.toBeInTheDocument();
+});
+
 test("disk scan panel: not enabled reads as unknown, never as clean", async () => {
   diskScanAsset({ asset_id: "i-1", state: "not_enabled", gap: "not_enabled", volumes: [] });
   renderApp("/investigate/assets/i-1");
@@ -104,7 +117,130 @@ test("disk scan panel: a gap is explained in plain English with the volume marke
 
   const panel = await screen.findByRole("region", { name: "Disk scan" });
   expect(within(panel).getByText("Not scanned")).toBeInTheDocument();
-  expect(within(panel).getAllByText(/encrypted and the scanner's role cannot use its key/).length).toBeGreaterThan(0);
+  expect(within(panel).getAllByText(/encrypted and no key is available to read it/).length).toBeGreaterThan(0);
   expect(within(panel).getByText(/Not read\./)).toBeInTheDocument();
   expect(within(panel).queryByText(/0 packages/)).not.toBeInTheDocument();
+});
+
+function runtimeAsset(type: string) {
+  server.use(
+    meHandler("viewer"),
+    http.get("/api/assets/k-1", () => HttpResponse.json({ ...asset, id: "k-1", name: "web", type, provider: "kubernetes", region: "prod" })),
+    http.get("/api/assets/k-1/blast-radius", () =>
+      HttpResponse.json({ seed_id: "k-1", max_depth: 2, truncated: false, assets: [], edges: [] }),
+    ),
+    http.get("/api/assets/k-1/runtime-events", () =>
+      HttpResponse.json({ asset_id: "k-1", window_days: 7, events: [] }),
+    ),
+  );
+}
+
+test("runtime events panel shows on a Kubernetes workload", async () => {
+  runtimeAsset("k8s_deployment");
+  renderApp("/investigate/assets/k-1");
+
+  expect(await screen.findByText("Runtime events")).toBeInTheDocument();
+  expect(await screen.findByText(/No runtime events in the last 7 days/)).toBeInTheDocument();
+});
+
+test("runtime events panel does not show on an asset that cannot receive events", async () => {
+  runtimeAsset("s3_bucket");
+  renderApp("/investigate/assets/k-1");
+
+  expect(await screen.findByRole("heading", { name: "web" })).toBeInTheDocument();
+  expect(screen.queryByText("Runtime events")).not.toBeInTheDocument();
+});
+
+test("the header spells out a Kubernetes workload type", async () => {
+  runtimeAsset("k8s_deployment");
+  renderApp("/investigate/assets/k-1");
+
+  expect(await screen.findByRole("heading", { name: "web" })).toBeInTheDocument();
+  expect(screen.getByText("Deployment")).toBeInTheDocument();
+  expect(screen.queryByText("Deploy")).not.toBeInTheDocument();
+});
+
+test("the header names every Kubernetes type in full and leaves other types alone", () => {
+  expect(headerTypeLabel("k8s_statefulset")).toBe("StatefulSet");
+  expect(headerTypeLabel("k8s_daemonset")).toBe("DaemonSet");
+  expect(headerTypeLabel("k8s_job")).toBe("Job");
+  expect(headerTypeLabel("k8s_pod")).toBe("Pod");
+  expect(headerTypeLabel("k8s_cluster")).toBe("Cluster");
+  expect(headerTypeLabel("k8s_namespace")).toBe("Namespace");
+  expect(headerTypeLabel("k8s_service_account")).toBe("Service account");
+  expect(headerTypeLabel("s3_bucket")).toBe(typeMetaFor("s3_bucket").label);
+  expect(headerTypeLabel("something_new")).toBe("something_new");
+});
+
+const workload = { ...asset, id: "k-1", name: "web", type: "k8s_deployment", provider: "kubernetes", region: "prod" };
+const pod = { ...workload, id: "k-1-pod", name: "web-abc", type: "k8s_pod" };
+
+function workloadBlast(blast: () => Response | Promise<Response>) {
+  server.use(
+    meHandler("viewer"),
+    http.get("/api/assets/k-1", () => HttpResponse.json(workload)),
+    http.get("/api/assets/k-1/blast-radius", blast),
+    http.get("/api/assets/k-1/runtime-events", () => HttpResponse.json({ asset_id: "k-1", window_days: 7, events: [] })),
+  );
+}
+
+test("a workload's blast radius says it was taken through its pods", async () => {
+  workloadBlast(() =>
+    HttpResponse.json({
+      seed_id: "k-1",
+      max_depth: 4,
+      truncated: false,
+      via_pods: 2,
+      assets: [workload, pod, { ...asset, id: "role-1", name: "reader", type: "k8s_cluster_role" }],
+      edges: [
+        { src_id: "k-1", dst_id: "k-1-pod", edge_type: "has_pod" },
+        { src_id: "k-1-pod", dst_id: "role-1", edge_type: "can_access" },
+      ],
+    }),
+  );
+  renderApp("/investigate/assets/k-1");
+
+  expect(await screen.findByText(/^Through its 2 pods/)).toBeInTheDocument();
+  expect(screen.getByText("2 connected")).toBeInTheDocument();
+});
+
+test("a workload with more pods than are walked says its reach is a lower bound", async () => {
+  workloadBlast(() =>
+    HttpResponse.json({ seed_id: "k-1", max_depth: 4, truncated: true, via_pods: 5, assets: [workload, pod], edges: [] }),
+  );
+  renderApp("/investigate/assets/k-1");
+
+  expect(await screen.findByText(/more pods than are walked.*lower bound/)).toBeInTheDocument();
+  expect(screen.queryByText(/showing the first reachable assets/)).not.toBeInTheDocument();
+});
+
+test("a workload with no pods in the inventory says there is nothing to walk, not that it is isolated", async () => {
+  workloadBlast(() =>
+    HttpResponse.json({ seed_id: "k-1", max_depth: 4, truncated: false, via_pods: 0, assets: [workload], edges: [] }),
+  );
+  renderApp("/investigate/assets/k-1");
+
+  expect(await screen.findByText(/no pods in the inventory, so there is nothing to walk/)).toBeInTheDocument();
+});
+
+test("a workload whose pods could not be read shows the failure, not an empty blast radius", async () => {
+  workloadBlast(() =>
+    HttpResponse.json(
+      { detail: "this workload's reach could not be measured: its pods could not be read" },
+      { status: 503 },
+    ),
+  );
+  renderApp("/investigate/assets/k-1");
+
+  expect(await screen.findByText(/reach could not be measured/)).toBeInTheDocument();
+  expect(screen.queryByText(/Isolated/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Through its/)).not.toBeInTheDocument();
+});
+
+test("an asset without via_pods has no pods line", async () => {
+  workloadBlast(() => HttpResponse.json({ seed_id: "k-1", max_depth: 3, truncated: false, assets: [workload], edges: [] }));
+  renderApp("/investigate/assets/k-1");
+
+  expect(await screen.findByText(/Isolated/)).toBeInTheDocument();
+  expect(screen.queryByText(/Through its/)).not.toBeInTheDocument();
 });

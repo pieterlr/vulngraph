@@ -249,34 +249,114 @@ A control that cannot be assessed because the data is missing is shown as unknow
 
 ## Disk scan results
 
-Illustrative, not a recording. With disk scanning on for a connector, an EC2 instance that has no SSM inventory
-reports what its boot disk gave:
+This is a recording of the bundled demo estate, where the scanner reads a disk image bundled with Vulngraph and no
+cloud snapshot. With disk scanning on for a connector, an EC2 instance that has no SSM inventory reports what its
+boot disk gave:
 
 ```jsonc
-// GET /api/assets/i-0abc123def456/disk-scan
+// GET /api/assets/i-0acme00000000web1/disk-scan
 {
-  "asset_id": "i-0abc123def456",
+  "asset_id": "i-0acme00000000web1",
   "state": "scanned",
   "volumes": [{
-    "volume_ref": "vol-0123456789abcdef0", "snapshot_source": "reused",
+    "volume_ref": "demo-image-debian12", "snapshot_source": "bundled_image",
     "encrypted": false, "inventory_known": true, "cve_matchable_known": true,
-    "package_count": 312, "observed_at": "2026-11-25T08:40:00Z"
+    "package_count": 4, "observed_at": "2026-12-08T12:32:00Z"
   }]
 }
 ```
 
+![The Disk scan panel on acme-web-1: Scanned, 4 packages read from a bundled demo disk image](images/disk-scan-dark.png)
+
 An instance whose connector has not opted in, or whose disk could not be read, says so instead, and its
-volumes carry a `gap` and no package count:
+volumes carry a `gap` and no package count. This is the demo's encrypted batch worker:
 
 ```jsonc
-{ "asset_id": "i-0fedcba987654", "state": "none", "gap": "encrypted_no_key",
-  "volumes": [{ "volume_ref": "vol-0aaaa", "encrypted": true, "inventory_known": false,
+// GET /api/assets/i-0acme0000000batch1/disk-scan
+{ "asset_id": "i-0acme0000000batch1", "state": "none", "gap": "encrypted_no_key",
+  "volumes": [{ "volume_ref": "demo-image-encrypted", "snapshot_source": "bundled_image",
+                "encrypted": true, "inventory_known": false,
                 "cve_matchable_known": false, "gap": "encrypted_no_key", "package_count": 0,
-                "observed_at": "2026-11-25T08:41:00Z" }] }
+                "observed_at": "2026-12-08T12:32:01Z" }] }
 ```
 
 `not_enabled` and `none` are unknown, never "no vulnerabilities". The asset page shows the same thing in a
 Disk scan panel. Setup is in [capabilities](capabilities.md#vm-disk-scanning).
+
+![Clip: the demo connector's disk scan control, then the Disk scan panel of the scanned web server and of the encrypted batch worker](images/clip-diskscan-dark.gif)
+
+### Try it on the demo estate
+
+With the demo connector, disk scanning reads a bundled disk image with the same scanner and pipeline used for
+cloud snapshots; no cloud snapshot is read. The web server `acme-web-1` has a readable Debian 12 disk and the batch
+worker `acme-batch-1` an encrypted one, so one shows packages and the other shows a gap.
+
+1. Set `DISK_SCAN_ENABLED=true` and `DISK_SCAN_ENVELOPE_KEY` (for example `openssl rand -base64 32`) on the worker
+   and the scanner, and restart them ([configuration](configuration.md)).
+2. Sign in as an admin, open **Settings → Connectors**, click **Configure disk scan** on the demo connector, choose
+   **Existing snapshots (read only)**, type the confirmation sentence and save. The demo never offers snapshot
+   creation. Nothing is turned on until you do this.
+3. Wait for the next disk-scan plan (the worker plans once an hour), then click **Sync now** on the connector so
+   the sync stamps the two VMs.
+4. Open **Investigate → Assets → acme-web-1**. The Disk scan panel reads `Scanned`, 4 packages from a bundled demo
+   disk image. `acme-batch-1` reads `Not scanned` with the `encrypted_no_key` gap, which is unknown, not clean. The
+   web server's `libssl3` goes through the same OSV job as the demo's LiteLLM packages, which asks osv.dev, so
+   its vulnerability findings appear after the next OSV sweep and need internet access. In this recording they
+   appeared within a minute of the sync, for example `CVE-2024-4741 in libssl3 3.0.11-1~deb12u2`.
+
+## Runtime events on a workload
+
+The asset page of a Kubernetes workload lists what Falco and Tetragon reported for it: a summary of the rules by severity,
+then per rule a card with the sensor, the severity when the sensor gave one, what happened in words, when it was last
+seen, a strip of the hours it was active over the week and the newest sample's command line, pod, container, image and
+node, most severe rule first. A card's "Details" button lists every field of the sample; the section shows three
+rules until "Show all" is clicked. Each card also says on how many of the last 7 days the rule was seen. These are context for the
+person reading; they never change a score. The bundled demo estate has no Kubernetes cluster, so these clips are not of the demo estate.
+
+The three clips and two stills below show one small shop in a local Kubernetes test cluster (kind) that the
+[Kubernetes connector](connecting.md#kubernetes) read, so the workloads, their internet exposure, permissions and findings
+are what Vulngraph collected. The runtime alerts are sample events sent through Falcosidekick and Fluent Bit with the
+configurations on the [runtime events](runtime-events.md) page; no sensor watched that cluster. The assistant's replies are
+what the model returned in that take, with the wait for the model shortened; the two clips with the assistant also play
+1.3 times faster than captured. The recording script repeats a take from the start when a step fails, and resets the marks first.
+
+`payments-api` has an ingress whose address Kubernetes has not published, so the graph reports its internet exposure as
+possible, not confirmed. It runs a privileged container on an old image and uses a service account bound to a cluster role
+that reads secrets. `checkout` is internal, with no internet route, and has a note saying its release job opens a shell during
+rollouts. A release replaces its pod, so the earlier days' shell events came from earlier pods of the same Deployment; Vulngraph
+attributes them to the workload, which is why one rule shows several days. The times on the cards are in the viewer's time zone.
+
+![Clip: the asset page of the payments-api deployment, then its Runtime events section with the critical Falco rule on top, one card's Details opened, then expanded with Show all to six rules from Falco and Tetragon, ending on the Blast radius panel](images/clip-runtime-dark.gif)
+
+The first clip is the `payments-api` page: its details, then the Runtime events section with the critical rule first, the
+activity strips, one card's Details and "Show all", and last the Blast radius panel, which for a workload shows what its pods
+reach ("Through its 1 pod"). All its events are from today, so the cards say when they were first seen and carry no
+several-days line.
+
+![The Runtime events section of payments-api expanded to six rules: a critical Falco outbound connection to a command-and-control server, two Falco warnings for a read of /etc/shadow and a terminal shell, and three Tetragon cards for a file access, a connection to 203.0.113.9:80 and a curl process](images/runtime-events-dark.png)
+
+### Asking about a signal
+
+"Ask AI" on a card hands the signal to the assistant, which investigates the workload in the graph
+([asking the assistant](runtime-events.md#asking-the-assistant-about-a-signal)).
+
+![Clip: Ask AI on the critical Outbound Connection to C2 Servers rule of payments-api; the chat opens, the answer streams in and is read from the top: the shell, download, credential read and outbound connection in sequence, a possible but unconfirmed internet route, its image findings and the cluster role its service account holds, and the advice not to mark it expected](images/clip-runtime-ai-dark.gif)
+
+In that take the answer lists the sequence on the pod, gives the internet route as "possible, not confirmed", names the image's
+known-exploited finding and the cluster role its service account is bound to, and says: "Do not mark this expected."
+
+### A person's decision
+
+![Clip: the checkout deployment with its note, then the Runtime events section where the interactive-shell Tetragon rule is seen on four days and an agent's suggestion to mark it expected waits; Ask AI answers citing the note; then Edit and mark expected is chosen, the reason and expiry are changed and saved, and the card moves under the Expected divider](images/clip-runtime-expected-dark.gif)
+
+On `checkout` the Tetragon rule `interactive-shell` is seen on four of the last seven days, and an agent suggested it as
+expected through the MCP `mark_runtime_event_expected` tool; the suggestion, with who made it and when it expires, waits for a
+person. The answer cites the note and says: "I can't do that myself, and the existing mark remains only a proposal until someone
+does." The person then chooses "Edit and mark expected", writes their own reason, picks an expiry and saves. The card gets an
+Expected chip, says who set it, and moves under the Expected divider
+([marking a signal as expected](runtime-events.md#marking-a-signal-as-expected)).
+
+![The Runtime events section of checkout after the mark was saved: the interactive-shell card with an Expected chip and the person's reason under an Expected (1) divider, with its several-days line and weekly activity strip](images/runtime-expected-dark.png)
 
 ## Bring your own scanner: submit a VM's packages
 

@@ -8,6 +8,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/asset"
 	"github.com/vulngraph/vulngraph/internal/app/finding"
 	"github.com/vulngraph/vulngraph/internal/app/note"
+	"github.com/vulngraph/vulngraph/internal/app/runtimeevent"
 	"github.com/vulngraph/vulngraph/internal/app/suppress"
 	"github.com/vulngraph/vulngraph/pkg/log"
 )
@@ -33,14 +34,29 @@ type (
 	Notes interface {
 		ForSubject(ctx context.Context, kind, subjectID string) ([]note.Note, error)
 	}
+	// RuntimeEvents reads the sensor events reported for an asset over the last
+	// runtimeevent.Retention. runtimeevent.Reader implements it.
+	RuntimeEvents interface {
+		ForAsset(ctx context.Context, a asset.Asset) (runtimeevent.SummaryPage, error)
+	}
 )
+
+// RuntimeEventsNote is attached to every bundle that carries runtime events.
+const RuntimeEventsNote = "Runtime events are samples (at most 256 kept per workload, sensor and hour), not counts; " +
+	"an asset with no events is not evidence that its workload is quiet."
+
+// maxBundleRuntimeRules is how many of the first rules, most severe first, a bundle
+// carries; the investigation reaches assistants whole, so it is bounded here.
+const maxBundleRuntimeRules = 20
 
 // Service assembles asset context.
 type Service struct {
 	assets       BlastReader
 	findings     FindingLister
-	suppressions Suppressions // nil => suppression standing unknown
-	notes        Notes        // nil => notes unknown
+	suppressions Suppressions  // nil => suppression standing unknown
+	notes        Notes         // nil => notes unknown
+	events       RuntimeEvents // nil => runtime events unknown
+	workloads    *workloadReader
 }
 
 func NewService(assets BlastReader, findings FindingLister) *Service {
@@ -58,6 +74,21 @@ func (s *Service) WithSuppressions(sp Suppressions) *Service {
 // notes_known=false.
 func (s *Service) WithNotes(n Notes) *Service {
 	s.notes = n
+	return s
+}
+
+// WithRuntimeEvents wires the runtime events read. Without it every
+// investigation reports runtime_events_known=false.
+func (s *Service) WithRuntimeEvents(e RuntimeEvents) *Service {
+	s.events = e
+	return s
+}
+
+// WithWorkloads wires what a Kubernetes workload's investigation needs beyond
+// the workload row: its pods, the paths leading to it and the findings on its
+// images' packages. Without it a workload is investigated as a bare asset.
+func (s *Service) WithWorkloads(g WorkloadGraph, f ResourceFindings) *Service {
+	s.workloads = &workloadReader{graph: g, findings: f}
 	return s
 }
 
@@ -172,32 +203,12 @@ func (s *Service) Investigate(ctx context.Context, a asset.Asset, m alertctx.Mat
 	}
 
 	s.addNotes(ctx, out, a.ID)
+	eventsPart := s.addRuntimeEvents(ctx, out, a)
 
-	blastPart := "blast radius unavailable"
-	br, err := s.assets.BlastRadius(ctx, a.ID, 3)
-	if err != nil {
-		log.FromContext(ctx).Warn().Err(err).Str("asset_id", a.ID).Msg("assetctx: investigate blast radius unavailable")
-		out["blast_radius_known"], out["blast_radius_reason"] = false, "the blast-radius walk failed"
-	} else {
-		reachable := ReachableFrom(br, a.ID)
-		brAssets := reachable
-		if maxBR > 0 && len(brAssets) > maxBR {
-			brAssets = brAssets[:maxBR]
-		}
-		out["blast_radius_known"] = true
-		out["blast_radius_count"] = len(reachable)
-		out["blast_radius_truncated"] = br.Truncated
-		out["blast_radius_assets"] = brAssets
-		out["blast_radius_edges"] = br.Edges
-		atLeast := ""
-		if br.Truncated {
-			atLeast = "at least "
-		}
-		blastPart = fmt.Sprintf("blast radius reaches %s%d assets", atLeast, len(reachable))
-	}
+	blastPart := s.addBlast(ctx, out, a, maxBR)
 
-	out["investigation_summary"] = fmt.Sprintf("%s %s (risk score %d/100) — %s, %s",
-		a.Type, a.Name, a.RiskScore, findingsPart, blastPart)
+	out["investigation_summary"] = fmt.Sprintf("%s %s (risk score %d/100) — %s, %s%s",
+		a.Type, a.Name, a.RiskScore, findingsPart, blastPart, eventsPart)
 	return out
 }
 
@@ -219,6 +230,62 @@ func (s *Service) addNotes(ctx context.Context, out map[string]any, assetID stri
 	out["notes"], out["notes_known"] = note.Views(notes), true
 }
 
+// addRuntimeEvents sets the asset's runtime events on the bundle. A failed or
+// unwired read is runtime_events_known=false with no runtime_events key: an
+// empty list would read as "no runtime events". It returns the neutral summary
+// clause, empty unless events were read and found; the events never enter a
+// count that reads as a risk verdict.
+func (s *Service) addRuntimeEvents(ctx context.Context, out map[string]any, a asset.Asset) string {
+	out["runtime_events_known"] = false
+	if s.events == nil {
+		out["runtime_events_reason"] = "no runtime event source is configured"
+		return ""
+	}
+	page, err := s.events.ForAsset(ctx, a)
+	if err != nil {
+		log.FromContext(ctx).Warn().Err(err).Str("asset_id", a.ID).Msg("assetctx: runtime events read failed; runtime_events_known=false")
+		out["runtime_events_reason"] = "the runtime events read failed"
+		return ""
+	}
+	sums, more := page.Rules, page.More
+	if len(sums) > maxBundleRuntimeRules {
+		sums, more = sums[:maxBundleRuntimeRules], true
+	}
+	out["runtime_events"], out["runtime_events_known"] = runtimeevent.Views(sums), true
+	out["runtime_events_note"] = RuntimeEventsNote
+	out["runtime_expectations_known"] = page.ExpectationsKnown
+	if !page.ExpectationsKnown {
+		out["runtime_expectations_reason"] = "the expected marks could not be read; no rule is shown as expected"
+	}
+	atLeast := ""
+	if more {
+		out["runtime_events_count_at_least"] = true
+		atLeast = "at least "
+	}
+	if len(sums) == 0 {
+		return ""
+	}
+	part := fmt.Sprintf("; runtime events seen for %s%d rules in 7 days", atLeast, len(sums))
+	if len(sums) == 1 && !more {
+		part = "; runtime events seen for 1 rule in 7 days"
+	}
+	if n := expectedCount(sums); page.ExpectationsKnown && n > 0 {
+		part += fmt.Sprintf(", %d marked expected", n)
+	}
+	return part
+}
+
+// expectedCount is how many rules a person confirmed expected and that have not lapsed.
+func expectedCount(sums []runtimeevent.RuleSummary) int {
+	n := 0
+	for _, s := range sums {
+		if s.Expected != nil && s.Expected.Counts() {
+			n++
+		}
+	}
+	return n
+}
+
 // ReachableFrom is the blast radius without its seed: the walk returns the
 // seed itself among its assets, and an asset is not part of its own blast
 // radius.
@@ -230,4 +297,37 @@ func ReachableFrom(br asset.BlastRadius, seedID string) []asset.Asset {
 		}
 	}
 	return out
+}
+
+// addBlast sets the reach sections and returns the summary clause. A workload's
+// own row has no outgoing edges, so its reach is read through its pods.
+func (s *Service) addBlast(ctx context.Context, out map[string]any, a asset.Asset, maxBR int) string {
+	if s.workloads != nil && isWorkload(a) {
+		return s.addWorkloadBlast(ctx, out, a, maxBR)
+	}
+	br, err := s.assets.BlastRadius(ctx, a.ID, 3)
+	if err != nil {
+		log.FromContext(ctx).Warn().Err(err).Str("asset_id", a.ID).Msg("assetctx: investigate blast radius unavailable")
+		out["blast_radius_known"], out["blast_radius_reason"] = false, "the blast-radius walk failed"
+		return "blast radius unavailable"
+	}
+	return setBlast(out, ReachableFrom(br, a.ID), br.Truncated, br.Edges, maxBR)
+}
+
+// setBlast writes the reach fields for a list of reachable assets.
+func setBlast(out map[string]any, reachable []asset.Asset, truncated bool, edges []asset.Edge, maxBR int) string {
+	shown := reachable
+	if maxBR > 0 && len(shown) > maxBR {
+		shown = shown[:maxBR]
+	}
+	out["blast_radius_known"] = true
+	out["blast_radius_count"] = len(reachable)
+	out["blast_radius_truncated"] = truncated
+	out["blast_radius_assets"] = shown
+	out["blast_radius_edges"] = edges
+	atLeast := ""
+	if truncated {
+		atLeast = "at least "
+	}
+	return fmt.Sprintf("blast radius reaches %s%d assets", atLeast, len(reachable))
 }

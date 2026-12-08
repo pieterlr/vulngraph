@@ -42,6 +42,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/policy"
 	"github.com/vulngraph/vulngraph/internal/app/reasoncache"
 	"github.com/vulngraph/vulngraph/internal/app/respond"
+	"github.com/vulngraph/vulngraph/internal/app/runtimeevent"
 	"github.com/vulngraph/vulngraph/internal/app/savedquery"
 	"github.com/vulngraph/vulngraph/internal/app/suppress"
 	"github.com/vulngraph/vulngraph/internal/app/webhook"
@@ -509,7 +510,11 @@ func serve(ctx context.Context, getenv func(string) string) error {
 	alertCtxSvc := alertctx.NewService(alertctx.NewCHRepo(ch), assetSvc, findingCtxBlast, findingSvc)
 	// Asset context for the assistants (MCP and chat): findings with their
 	// suppression standing, plus the blast radius.
-	assetCtxSvc := assetctx.NewService(assetSvc, findingSvc).WithSuppressions(suppressSvc).WithNotes(noteSvc)
+	runtimeEventRepo := runtimeevent.NewCHRepo(ch)
+	runtimeExpectRepo := runtimeevent.NewExpectationPGRepo(pool)
+	runtimeEventReader := runtimeevent.NewReader(runtimeEventRepo, assetSvc).WithExpectations(runtimeExpectRepo)
+	assetCtxSvc := assetctx.NewService(assetSvc, findingSvc).WithSuppressions(suppressSvc).WithNotes(noteSvc).
+		WithRuntimeEvents(runtimeEventReader).WithWorkloads(assetSvc, findingSvc)
 	var riskTiers []explore.Repo
 	if serveLadybug != nil {
 		riskTiers = append(riskTiers, serveLadybug)
@@ -700,11 +705,17 @@ func serve(ctx context.Context, getenv func(string) string) error {
 	// 60 submissions an hour per key and asset, bursting 10.
 	pkgInvSvc := pkginv.NewService(pkginv.NewPGRepo(pool), assetSvc, connectorSvc, forget.NewPGRepo(pool),
 		adminAudit, auth.NewKeyedLimiter(1, 10), feeds.AdvisorySources)
+	// Per key: 600 requests a minute, bursting 1200, charged before the body is
+	// read; and 600 stored events a minute, bursting 1200.
+	runtimeEventSvc := runtimeevent.NewService(runtimeEventRepo, assetSvc, adminAudit,
+		auth.NewKeyedLimiter(600, 1200), auth.NewKeyedLimiter(600, 1200))
+	runtimeExpectSvc := runtimeevent.NewExpectService(runtimeExpectRepo, assetSvc, runtimeEventRepo, adminAudit)
 	diskScanSvc := serveDiskScan(pool)
 	srv := httpsrv.New(addr, httpsrv.Handlers{
-		Security:   security,
-		Auth:       authHandler,
-		Asset:      asset.NewHandler(assetSvc, httpsrv.AssetRiskProvider(findingSvc)).WithOwnerTagKeys(ownerTagKeys(getenv)),
+		Security: security,
+		Auth:     authHandler,
+		Asset: asset.NewHandler(assetSvc, httpsrv.AssetRiskProvider(findingSvc)).WithOwnerTagKeys(ownerTagKeys(getenv)).
+			WithWorkloadReach(assetctx.NewWorkloadReach(assetSvc)),
 		Connector:  connector.NewHandler(connectorSvc, enqueuer),
 		Finding:    finding.NewHandler(findingSvc, suppressSvc),
 		FindingCtx: findingctx.NewHandler(findingCtxSvc),
@@ -719,12 +730,13 @@ func serve(ctx context.Context, getenv func(string) string) error {
 		Govern:     governHandler,
 		MCP: mcp.NewHandler(assetSvc, findingSvc, findingCtxSvc, complianceSvc, exploreSvc, cypherRunner, graphStats, suppressSvc, liveAWS, connectorSvc, executorSvc).
 			WithLiveRole(liveRole).WithAudit(liveAudit).WithAlertContext(alertCtxSvc).
-			WithResourceResolver(alertCtxSvc, assetCtxSvc).WithFindingAnnotator(assetCtxSvc).WithNotes(noteSvc).
+			WithResourceResolver(alertCtxSvc, assetCtxSvc).WithFindingAnnotator(assetCtxSvc).WithNotes(noteSvc).WithRuntimeExpected(runtimeExpectSvc).
 			WithDriftAnalysis(driftAnalyses).WithPackageInventory(pkgInvSvc).WithEstateOverview(overviewSvc).
 			WithResourceRefresh(enqueuer, assetSvc, connectorSvc, auth.NewKeyedLimiter(1, 2)).
 			WithDiskScan(diskScanSvc, diskScanStamps{assets: assetSvc}),
 		DriftAnalysis: driftanalysis.NewHandler(driftAnalyses),
 		PkgInv:        pkginv.NewHandler(pkgInvSvc),
+		RuntimeEvents: runtimeevent.NewHandler(runtimeEventSvc, runtimeEventReader).WithExpectations(runtimeExpectSvc),
 		DiskScan:      newDiskScanHandler(diskScanSvc, connectorSvc, assetSvc),
 		AlertCtx:      alertctx.NewHandler(alertCtxSvc),
 		Explore: func() *explore.Handler {

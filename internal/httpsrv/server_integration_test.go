@@ -40,6 +40,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/policy"
 	"github.com/vulngraph/vulngraph/internal/app/reasoncache"
 	"github.com/vulngraph/vulngraph/internal/app/respond"
+	"github.com/vulngraph/vulngraph/internal/app/runtimeevent"
 	"github.com/vulngraph/vulngraph/internal/app/savedquery"
 	"github.com/vulngraph/vulngraph/internal/app/suppress"
 	"github.com/vulngraph/vulngraph/internal/app/webhook"
@@ -101,7 +102,7 @@ func buildServer(t *testing.T) (*http.Server, func(email string) *http.Cookie) {
 
 	srv := New(":0", Handlers{
 		// The tests log in many times; login brute-force limits are covered in auth.
-		Auth:          auth.NewHandler(authSvc).WithLoginRateLimit(nil, nil),
+		Auth:          auth.NewHandler(authSvc).WithLoginRateLimit(nil, nil).WithAPIKeys(keyVerifier{apikey.NewService(apikey.NewPGRepo(pool))}),
 		Asset:         asset.NewHandler(assetSvc, AssetRiskProvider(findingSvc)),
 		Connector:     connector.NewHandler(connSvc, jobs.NewEnqueuer(insertClient)),
 		Finding:       finding.NewHandler(findingSvc, suppressSvc),
@@ -133,6 +134,11 @@ func buildServer(t *testing.T) (*http.Server, func(email string) *http.Cookie) {
 		// A session (viewer or admin) is refused with 403 before any dependency is touched.
 		PkgInv: pkginv.NewHandler(pkginv.NewService(pkginv.NewPGRepo(pool), assetSvc, connSvc, forget.NewPGRepo(pool),
 			audit.NewService(audit.NewCHRepo(ch)), auth.NewKeyedLimiter(1, 10), func() distro.Sources { return nil })),
+		// A session is refused with 403 before any dependency is touched.
+		RuntimeEvents: runtimeevent.NewHandler(runtimeevent.NewService(runtimeevent.NewCHRepo(ch), assetSvc,
+			audit.NewService(audit.NewCHRepo(ch)), auth.NewKeyedLimiter(1, 25), auth.NewKeyedLimiter(600, 1200)),
+			runtimeevent.NewReader(runtimeevent.NewCHRepo(ch), assetSvc).WithExpectations(runtimeevent.NewExpectationPGRepo(pool))).
+			WithExpectations(runtimeevent.NewExpectService(runtimeevent.NewExpectationPGRepo(pool), assetSvc, runtimeevent.NewCHRepo(ch), audit.NewService(audit.NewCHRepo(ch)))),
 	})
 
 	login := func(email string) *http.Cookie {
@@ -288,4 +294,52 @@ func TestServerRouting_AllWritesRequireAdmin(t *testing.T) {
 				"%s %s must reject an unauthenticated caller with 401", rt.Method, rt.Path)
 		})
 	}
+}
+
+// keyVerifier adapts apikey.Service to the auth handler's verifier, as serve does.
+type keyVerifier struct{ svc *apikey.Service }
+
+func (v keyVerifier) Verify(ctx context.Context, plaintext string) (auth.APIKeyRecord, error) {
+	key, err := v.svc.Verify(ctx, plaintext)
+	if err != nil {
+		return auth.APIKeyRecord{}, err
+	}
+	rec := auth.APIKeyRecord{
+		ID: key.ID, UserID: key.UserID, Name: key.Name, Scope: string(key.Scopes),
+		OwnerEmail: key.OwnerEmail, OwnerRole: auth.Role(key.OwnerRole), OwnerCreatedAt: key.OwnerCreatedAt,
+		OwnerAdminSince: key.OwnerAdminSince, OwnerAuthorityVersion: key.OwnerAuthorityVersion,
+	}
+	if key.ExpiresAt != nil {
+		rec.ExpiresAt = *key.ExpiresAt
+	}
+	return rec, nil
+}
+
+// mintKey creates an admin user and a key of the given scope for it, and
+// returns the key. The user (and with it the key) is removed when the test ends.
+func mintKey(t *testing.T, scope apikey.Scope) string {
+	t.Helper()
+	ctx := context.Background()
+	pool, err := db.NewPool(ctx, pgDSN, db.MaxConnsWorker)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	cipher, err := connector.NewCipher(key)
+	require.NoError(t, err)
+	email := "key-owner-" + time.Now().Format("150405.000000000") + "@x.example"
+	user, err := auth.NewService(auth.NewPGRepo(pool, cipher)).CreateUser(ctx, email, pw, auth.RoleAdmin)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", user.ID) })
+	_, plaintext, err := apikey.NewService(apikey.NewPGRepo(pool)).Create(ctx, user.ID, "contract", scope, nil)
+	require.NoError(t, err)
+	return plaintext
+}
+
+// doKey is do with an API key as the credential.
+func doKey(srv *http.Server, method, path, key, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, r)
+	return rec
 }

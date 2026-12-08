@@ -47,13 +47,67 @@ a list of steps (open a page, click, scroll, hold). These are plain captures at
 real speed and need no LLM.
 
 ```sh
-for scene in findings decisions posture drift identity assets data github; do
+for scene in findings decisions posture drift identity assets data github diskscan runtime; do
   COOKIE=/tmp/vulngraph-cookie OUT=../../docs/images/clip-$scene-dark.gif node clips.mjs $scene
 done
 ```
 
+The `diskscan` scene opens the demo connector's disk scan control, then the web server's and the batch
+worker's asset pages at their Disk scan panel. It assumes the opt-in is already done, like the other scenes assume a
+synced estate, and that the demo is the only connector (the first "Configure disk scan" button is the one opened):
+start the stack with `DISK_SCAN_ENABLED` and `DISK_SCAN_ENVELOPE_KEY` set, opt the demo connector in on the
+Connectors page, then sync once the scan has run.
+
+The `runtime` scene opens a Kubernetes workload's asset page (`RUNTIME_ASSET`, default
+`shop-prod/deployment/shop/payments-api`), its Runtime events panel (a card's Details, then "Show all") and ends on the Blast radius
+panel, which for a workload shows what its pods reach. It needs a cluster read by the Kubernetes connector
+(the bundled demo estate has none) and delivered Falco and Tetragon events.
+
 `PROBE=1 node clips.mjs <scene>` saves a still after each step instead of
 recording, which is the quick way to check a scene after the UI changes.
+
+## The runtime-ai clips
+
+`runtime-ai.mjs` records the two clips with the assistant, chosen with `SCENE`:
+
+- `critical` (`docs/images/clip-runtime-ai-dark.gif`): "Ask AI" on the critical rule of `shop-prod/deployment/shop/payments-api`.
+  After the answer it scrolls the chat to the top and reads down.
+- `expected` (`docs/images/clip-runtime-expected-dark.gif`): on an internal workload with a note
+  (`shop-prod/deployment/shop/checkout`): the note, the Tetragon rule `interactive-shell` seen on several days with an agent's
+  suggestion on it, "Ask AI" on that rule, then a person chooses "Edit and mark expected", types their own reason, picks an expiry
+  and saves. The card moves under the Expected divider with who set it.
+
+Both need a cluster collected by the Kubernetes connector (so the answer has exposure, permissions and findings to cite),
+delivered Falco and Tetragon events, a note on the `expected` workload that describes its shell, and an LLM provider for the
+chat. `RUNTIME_ASSET` names another workload.
+
+```sh
+COOKIE=/tmp/vulngraph-cookie AGENT_KEY=/tmp/vulngraph-agent-key SCENE=expected \
+  OUT=../../docs/images/clip-runtime-expected-dark.gif node runtime-ai.mjs
+```
+
+The `expected` scene changes state, so each take first reads the rule's mark, clears it with the revision the read reports (whoever
+set it), and has the admin API key in `AGENT_KEY` propose it again through the MCP `mark_runtime_event_expected` tool. That tool
+only accepts a rule that already has events on the asset, so deliver the events first. `OWN_REASON` replaces the reason the person
+types. Say so wherever the clips are used:
+
+- **The wait for the model is cut to about a second**, and playback is 1.3 times faster than captured. The reply is what the
+  model returned in that take.
+- **A take is repeated, up to three times,** when a step fails. Two recordings never match word for word.
+
+`ANSWER_OUT` saves the panel's text, and `PROBE=1` saves a still after each step. Oversized output can be shrunk with
+`gifsicle -O3 --lossy=40` (a higher value for a long clip).
+
+## The runtime stills
+
+`runtime-stills.mjs` saves a still of a workload's Runtime events panel at a 1000 px layout and 2x pixels, without the
+navigation bar or pointer. `ASSET` is the workload, `OUT` the file, `EXPAND=0` leaves "Show all" alone. It changes no state: for
+`docs/images/runtime-expected-dark.png` run the `expected` clip first (or mark the rule by hand) so the card shows its mark.
+
+```sh
+COOKIE=/tmp/vulngraph-cookie ASSET=shop-prod/deployment/shop/payments-api OUT=../../docs/images/runtime-events-dark.png node runtime-stills.mjs
+COOKIE=/tmp/vulngraph-cookie ASSET=shop-prod/deployment/shop/checkout EXPAND=0 OUT=../../docs/images/runtime-expected-dark.png node runtime-stills.mjs
+```
 
 ## What the hero recording changes
 

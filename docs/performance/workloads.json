@@ -1951,6 +1951,7 @@
         "module:internal/collect/demo/data.go",
         "module:internal/collect/demo/demo.go",
         "module:internal/collect/demo/dns.go",
+        "module:internal/collect/demo/diskscan.go",
         "module:internal/collect/demo/github.go",
         "module:internal/collect/demo/identity.go",
         "module:internal/collect/demo/services.go"
@@ -4773,6 +4774,32 @@
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
     {
+      "id": "http.runtime_events",
+      "title": "http / runtime_events",
+      "owner": "performance-assurance (#19)",
+      "weight": 5,
+      "rationale": "Availability, ingestion completeness, freshness or recovery depends on this path.",
+      "budget": "transport",
+      "scenarios": [
+        "transport"
+      ],
+      "status": "unmeasured",
+      "entries": [
+        "http:DELETE /api/assets/{id}/runtime-events/expected",
+        "http:GET /api/assets/{id}/runtime-events",
+        "http:GET /api/runtime-events/unmatched",
+        "http:POST /api/assets/{id}/runtime-events/expected/confirm",
+        "http:POST /api/runtime-events/{cluster}",
+        "http:PUT /api/assets/{id}/runtime-events/expected",
+        "openapi:/api/assets/{id}/runtime-events",
+        "openapi:/api/assets/{id}/runtime-events/expected",
+        "openapi:/api/assets/{id}/runtime-events/expected/confirm",
+        "openapi:/api/runtime-events/unmatched",
+        "openapi:/api/runtime-events/{cluster}"
+      ],
+      "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
+    },
+    {
       "id": "http.saved_queries",
       "title": "http / saved queries",
       "owner": "performance-assurance (#19)",
@@ -5042,6 +5069,7 @@
         "module:cmd/graph/demo.go",
         "module:cmd/graph/diskscan_aws.go",
         "module:cmd/graph/diskscan_cloud.go",
+        "module:cmd/graph/diskscan_demo.go",
         "module:cmd/graph/diskscan_wiring.go",
         "module:cmd/graph/drift_wiring.go",
         "module:cmd/graph/ecr_tokens.go",
@@ -5183,6 +5211,7 @@
         "mcp:list_connectors",
         "mcp:list_drift_analyses",
         "mcp:list_findings",
+        "mcp:mark_runtime_event_expected",
         "mcp:search_assets",
         "mcp:submit_package_inventory",
         "mcp:suppress_finding"
@@ -5263,7 +5292,11 @@
       "entries": [
         "module:internal/app/assetctx/domain.go",
         "module:internal/app/assetctx/findings.go",
-        "module:internal/app/assetctx/service.go"
+        "module:internal/app/assetctx/service.go",
+        "module:internal/app/assetctx/workload.go",
+        "module:internal/app/assetctx/workload_exposure.go",
+        "module:internal/app/assetctx/workload_pods.go",
+        "module:internal/app/assetctx/workload_reach.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
@@ -5802,6 +5835,7 @@
         "module:internal/app/mcp/tools_investigate.go",
         "module:internal/app/mcp/tools_note.go",
         "module:internal/app/mcp/tools_overview.go",
+        "module:internal/app/mcp/tools_runtime_expected.go",
         "module:internal/app/mcp/tools_suppress.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
@@ -6020,6 +6054,7 @@
         "module:internal/db/sqlcgen/pattern_verdicts.sql.go",
         "module:internal/db/sqlcgen/pkginv.sql.go",
         "module:internal/db/sqlcgen/reasoncache.sql.go",
+        "module:internal/db/sqlcgen/runtime_event_expectation.sql.go",
         "module:internal/db/sqlcgen/suppress.sql.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
@@ -6042,6 +6077,7 @@
         "migration:migrations/clickhouse/00004_precise_observations.sql",
         "migration:migrations/clickhouse/00005_asset_derivations.sql",
         "migration:migrations/clickhouse/00006_finding_changes.sql",
+        "migration:migrations/clickhouse/00007_runtime_events.sql",
         "migration:migrations/postgres/00001_init.sql",
         "migration:migrations/postgres/00002_drift_analysis.sql",
         "migration:migrations/postgres/00003_disk_scan.sql",
@@ -6063,6 +6099,8 @@
         "migration:migrations/postgres/00019_cloudflare_connector.sql",
         "migration:migrations/postgres/00020_oci_connector.sql",
         "migration:migrations/postgres/00021_notes.sql",
+        "migration:migrations/postgres/00022_disk_scan_bundled_image_source.sql",
+        "migration:migrations/postgres/00023_runtime_event_expectations.sql",
         "module:internal/migrate/migrate.go",
         "module:internal/migrate/scanner.go",
         "module:internal/migrate/status.go"
@@ -6235,6 +6273,33 @@
         "module:internal/app/pkginv/service.go",
         "module:internal/app/pkginv/validate.go",
         "module:internal/app/pkginv/verdict.go"
+      ],
+      "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
+    },
+    {
+      "id": "service.runtimeevent",
+      "title": "service / runtimeevent",
+      "owner": "performance-assurance (#19)",
+      "weight": 5,
+      "rationale": "Availability, ingestion completeness, freshness or recovery depends on this path.",
+      "budget": "pipeline",
+      "scenarios": [
+        "pipeline"
+      ],
+      "status": "unmeasured",
+      "entries": [
+        "module:internal/app/runtimeevent/domain.go",
+        "module:internal/app/runtimeevent/expect.go",
+        "module:internal/app/runtimeevent/expect_handler.go",
+        "module:internal/app/runtimeevent/expect_repo.go",
+        "module:internal/app/runtimeevent/expect_service.go",
+        "module:internal/app/runtimeevent/handler.go",
+        "module:internal/app/runtimeevent/parse.go",
+        "module:internal/app/runtimeevent/probe.go",
+        "module:internal/app/runtimeevent/reader.go",
+        "module:internal/app/runtimeevent/repo.go",
+        "module:internal/app/runtimeevent/service.go",
+        "module:internal/app/runtimeevent/view.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },

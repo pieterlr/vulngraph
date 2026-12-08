@@ -2,9 +2,9 @@ import { useState } from "react";
 import { Card } from "../components/ui";
 import { copyText } from "../lib/clipboard";
 
-// Mirrors the tools registered in internal/app/mcp (mcp.go's NewHandler plus
-// tools_cloud.go, tools_suppress.go, tools_alert.go, tools_investigate.go) —
-// keep in lockstep with those files when a tool is added, removed, or reworded.
+// Mirrors every tool registered in internal/app/mcp — keep in lockstep when a
+// tool is added, removed, or reworded. TestEveryMCPToolIsDocumented fails when
+// a registered tool is missing here or from docs/agent-access.md.
 const MCP_TOOLS = [
   { name: "graph_query",          description: "Answer a natural-language question about the asset graph: translates it to a query and runs it, returning matching assets + relationships." },
   { name: "get_asset_context",    description: "Asset details plus its blast radius (reachable assets), for triaging an asset's vulnerabilities." },
@@ -14,6 +14,7 @@ const MCP_TOOLS = [
   { name: "get_graph_stats",      description: "Node counts (assets, IAM roles, repos) in the security knowledge graph and whether the graph engine is ready." },
   { name: "get_estate_overview", description: "A small precomputed picture of the estate for orientation: open findings, graph readiness, connectors, last day's changes and suppressions. Each section says whether it was measured; a section that was not is unknown, never zero." },
   { name: "add_note",            description: "Record a short note (1–2000 characters) on an asset or a finding, expiring in 1–30 days. It is shown as unconfirmed until a person confirms it, and it is context only: it never changes a score or suppresses a finding. Admin only." },
+  { name: "mark_runtime_event_expected", description: "Suggest that one runtime rule on one workload is expected, with a reason, lapsing in 1–30 days. It is a suggestion a person must confirm: it never hides events and never changes a score. Admin only." },
   { name: "suppress_finding",     description: "Suppress a low-urgency finding with a reason and an expiry (1–30 days), after which it is triaged again. Refused for critical, must-fix, urgent or unscored findings. Admin only." },
   {
     name: "execute_action",
@@ -26,6 +27,13 @@ const MCP_TOOLS = [
   { name: "live_aws_describe",    description: "Query AWS live in real-time using a connector's credentials (describe_instance, describe_security_group, list_role_policies, list_attached_role_policies, describe_bucket). Returns fresh data, not cached scan results." },
   { name: "get_cloudtrail_events",description: "Recent CloudTrail API events for a resource or principal — what AWS API calls were made in the last N hours, including source_ip and principal_arn. Used for GuardDuty alert investigation." },
   { name: "list_connectors",      description: "List every connector (any provider, enabled or disabled) with its ID, type, enabled flag and sync status." },
+  { name: "request_security_group_refresh", description: "Request an audited AWS reread of one inventoried EC2 security group in its connector's home region, for checking a discrepancy against the inventory. Returns a refresh_id to poll with get_resource_refresh_status, or state busy when one is already running. It never submits replacement rules. Admin only." },
+  { name: "request_connector_refresh", description: "Request an audited full inventory of one enabled cloud or Kubernetes connector, followed by estate-wide correlation and a worker graph sync. Use when a discrepancy needs the surrounding resources reread. Returns a refresh_id to poll with get_resource_refresh_status. Admin only." },
+  { name: "get_resource_refresh_status", description: "Progress of a refresh requested with request_security_group_refresh or request_connector_refresh: its stage and state. worker_graph_ready confirms the worker graph synced after partial correlation; serving replicas may lag. Admin only." },
+  { name: "get_disk_scan_status", description: "Whether and how a VM's disk was read by agentless disk scanning. With asset_id: state (scanned, not_enabled or none), a gap reason and the latest result per volume. Without it: the most recent disk scan runs. not_enabled and none mean the disk was not read: unknown, never no vulnerabilities. Read-only." },
+  { name: "list_drift_analyses", description: "List the advisory LLM analyses of inventory drift batches (the changes on one connector since the last batch), newest first, over a lookback of up to 2160h and 1–200 results. scan_recommendation is recommended, not_needed or unknown; unknown means not analysed, never no scan needed." },
+  { name: "get_drift_analysis", description: "One drift batch analysis by batch_id: summary, per-asset changes, exposure judgement, and the scan recommendation with its reason and evidence. LLM-derived and advisory." },
+  { name: "submit_package_inventory", description: "Submit the installed-package inventory of one existing VM, replacing the key's previous inventory for it. Needs an inventory-scoped API key, which can call only this tool. The inventory is facts, not findings: the server matches vulnerabilities itself, and complete=true counts only when observed_at is under 7 days old and the OS resolves to an advisory source." },
 ];
 
 export function MCPSection() {

@@ -5,7 +5,7 @@ import { Button, ErrorNote } from "./ui";
 import { FormField, SuccessNote } from "./form";
 import { timeAgo } from "../lib/format";
 
-const SUPPORTED = ["aws", "azure", "gcp"];
+const SUPPORTED = ["aws", "azure", "gcp", "demo"];
 
 export function supportsDiskScan(type: string): boolean {
   return SUPPORTED.includes(type);
@@ -29,6 +29,8 @@ const MODE_HELP: Record<DiskScanMode, string> = {
   create_snapshots: "Also creates and deletes tagged snapshots with a separate, dedicated role. Needs that role set on the connector.",
 };
 
+const DEMO_MODE_HELP = "Reads the disk image bundled with Vulngraph. Nothing is read from a cloud account.";
+
 // ConnectorDiskScan is the disk scan section of a connector card: the current
 // mode for everyone, and for an admin the controls that change it. Turning it
 // on is the standing approval, so it needs the typed confirmation sentence.
@@ -51,6 +53,11 @@ export function ConnectorDiskScan({ connector: c, isAdmin }: { connector: Connec
       </div>
       {c.type === "gcp" && (
         <p className="mt-1 text-[11px] text-text-3">GCP: existing snapshots only, creation not available yet.</p>
+      )}
+      {c.type === "demo" && (
+        <p className="mt-1 text-[11px] text-text-3">
+          Demo: disk scanning reads a bundled disk image with the same scanner and pipeline used for cloud snapshots. No cloud snapshot is read.
+        </p>
       )}
       {isAdmin && open && <DiskScanSettings connector={c} />}
     </section>
@@ -93,7 +100,7 @@ function DiskScanSettings({ connector: c }: { connector: Connector }) {
         label="Mode"
         value={selected}
         onChange={(e) => { setPicked(e.target.value as DiskScanMode); setTyped(""); set.reset(); }}
-        help={MODE_HELP[selected]}
+        help={c.type === "demo" && selected === "existing_snapshots" ? DEMO_MODE_HELP : MODE_HELP[selected]}
       >
         {data.modes.map((m) => (
           <option key={m} value={m}>{MODE_LABEL[m] ?? m}</option>

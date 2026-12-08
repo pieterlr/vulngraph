@@ -181,6 +181,18 @@ var mutations = []Mutation{
 		Why: "a connector a user can create has no section in the connecting guide, so it ships with no setup instructions",
 	},
 	{
+		Guard: "TestEveryMCPToolIsDocumented", Pkg: "./internal/app/mcp",
+		File: "frontend/src/routes/Mcp.tsx",
+		Old:  `name: "get_drift_analysis"`, New: `name: "get_drift_analysis_removed"`,
+		Why: "a registered MCP tool is missing from the in-app MCP page, so users are never told it exists",
+	},
+	{
+		Guard: "TestEveryMCPToolIsDocumented", Pkg: "./internal/app/mcp",
+		File: "docs/agent-access.md",
+		Old:  "| `get_compliance` | Current CIS control coverage. |", New: "| `get_compliance_removed` | Current CIS control coverage. |",
+		Why: "the agent-access guide's tool table loses a registered MCP tool and keeps a name that is not one, so the guide is wrong in both directions",
+	},
+	{
 		Guard: "TestInventoryReconcilesShippedWorkloads", Pkg: "./internal/perfassurance",
 		File: "docs/performance/workloads.json",
 		Old:  `"mcp:get_disk_scan_status"`, New: `"mcp:missing_disk_scan_status"`,
@@ -2133,6 +2145,14 @@ var mutations = []Mutation{
 		New:  "import (\n\t\"errors\"\n\t\"time\"\n\n\t_ \"github.com/vulngraph/vulngraph/internal/app/note\"\n",
 		Why: "the belief package that forms a finding's severity judgment starts importing the note domain: " +
 			"free text a person or agent wrote could then steer a score or a decision",
+	},
+	{
+		Guard: "TestScoringAndDecisionPackagesDoNotImportNotes", Pkg: "./internal/app/note",
+		File: "internal/app/belief/domain.go",
+		Old:  "import (\n\t\"errors\"\n\t\"time\"\n",
+		New:  "import (\n\t\"errors\"\n\t\"time\"\n\n\t_ \"github.com/vulngraph/vulngraph/internal/app/runtimeevent\"\n",
+		Why: "the belief package that forms a finding's severity judgment starts importing the runtime-event domain: " +
+			"events a customer's sensor sent could then steer a score or a decision",
 	},
 	{
 		Guard: "TestSuppressIsWiredWithAudit", Pkg: "./cmd/graph",
@@ -5363,7 +5383,7 @@ var mutations = []Mutation{
 	{
 		Guard: "TestSetDiskScanMode_Refusals", Pkg: "./internal/app/connector",
 		File: "internal/app/connector/service_diskscan.go",
-		Old:  "\t\tif confirmation != DiskScanConfirmation {\n",
+		Old:  "\t\tif confirmation != DiskScanConfirmationFor(c.Type) {\n",
 		New:  "\t\tif false {\n",
 		Why: "disk scanning is enabled without the typed confirmation, so one stray request grants read access to " +
 			"every VM disk",
@@ -5577,6 +5597,10 @@ var exempt = map[string]string{
 	"TestGitHubVisibilityFixtureReplay":                               "reads measured collector fixture JSON to exercise correlation and native graph loading, not repository source; behavioral performance replay",
 	"TestPipelineSoak":                                                "reads collected API fixture JSON to exercise real workers, queues and databases, not repository source; behavioral integration test",
 	"TestConnectorSyncThroughput":                                     "reads measured API fixture JSON to exercise real storage, not repository source; behavioral database test",
+
+	"TestScanDisk_RealMke2fsImage":                                       "reads a committed disk image to run the scanner over, not repository source; behavioral test",
+	"TestDiskScanImageEndToEnd_ReadableDiskBecomesFleetFinding":          "reads a committed disk image to run the scanner and jobs over, not repository source; behavioral test",
+	"TestDiskScanImageEndToEnd_Postgres_ReadableDiskBecomesFleetFinding": "reads a committed disk image to run the scanner and jobs over, not repository source; behavioral database test",
 	// Asserts go.mod text. The only mutation that would make it fail is deleting
 	// the ldapserver replace, which changes module resolution for the whole build
 	// (go.sum carries no hash for the upstream GPL module), so the harness would

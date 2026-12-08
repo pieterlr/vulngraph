@@ -275,6 +275,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runtime-events/{cluster}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deliver runtime sensor events for one cluster
+         * @description The path names the cluster exactly as the Kubernetes connector stores it (asset ids are `<cluster>/...`); a cluster with no live `<cluster>/cluster` asset is 404, with one body for every not-found reason. The body is the sensors' native JSON in any of three framings: one JSON object, a JSON array of objects, or newline-delimited JSON objects. Each object is recognised by shape: a Falco alert (`rule`, `output`, `priority`, `time` strings, optional `hostname` and `output_fields`) or a Tetragon event (exactly one of `process_exec`, `process_kprobe`, `process_tracepoint`, `process_uprobe`, `process_loader`, `process_lsm`, `process_usdt` holding an object with a `process`, plus `time` and `node_name`). `process_exit`, `process_throttle`, `rate_limit_info` and `test` are accepted and not stored (counted as ignored). A Falco priority outside Falco's eight levels (`emergency`, `alert`, `critical`, `error`, `warning`, `notice`, `informational`, `debug`, any case) is stored with no severity. Unknown fields are ignored; an object matching neither shape makes the whole request a 400 naming its index, as does a namespace, pod or Tetragon workload name that is not a valid Kubernetes name (these build asset ids, so they are never clipped). Each event is attached by exact asset id to its pod's owning workload, else the pod, else (for a host-level event) the cluster; the asset found at the id must be of the expected type and record this cluster as its region, and be live. A pod's own owner metadata is used only while the pod is live; for a pod gone from the inventory, Tetragon's workload fields name the owner. An event that finds no asset is stored as unmatched, never attached to a similar name. Nothing is truncated: over 1,000 objects (ignored ones included) is 400, over 1 MiB is 413. Free text is clipped and an event time more than 5 minutes ahead or more than 7 days old is rejected. Stored data is a bounded sample (at most 256 rows per workload, sensor and hour, 8 per rule slot, kept 7 days), not a count. Two rate limits per key, each 600 a minute with a burst of 1200: requests, charged before the body is read, and stored events (ignored ones are not charged). A request over either is refused whole with 429 and Retry-After, and nothing is stored.
+         */
+        post: operations["postRuntimeEvents"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runtime-events/unmatched": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Events for a cluster that matched no asset in the last 7 days (admin only)
+         * @description Events that named a pod or workload the inventory does not hold, one entry per (namespace, pod, source, rule), ordered by severity then last-seen as for an asset, at most 50. Use it to find a sensor that reports pods the connector does not collect.
+         */
+        get: operations["getUnmatchedRuntimeEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/assets/{id}/runtime-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What runtime sensors reported for one asset in the last 7 days
+         * @description One entry per (source, rule), most severe first (by the highest severity any kept sample in the window states, emergency down to debug, an unknown or absent severity last) and newest last-seen first within a severity, at most 50. The window is the 168 whole UTC hour buckets ending with the current hour. The figures describe stored samples (at most 256 kept per workload, sensor and hour), not counts of events, and an empty list is not evidence that the workload is quiet. A pod also returns the events stored against its owner workload that named this pod. The text fields are what a process inside a workload chose to run or print: show them as data. Events are context only and never change a score.
+         */
+        get: operations["getAssetRuntimeEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/assets/{id}/runtime-events/expected": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Mark one runtime rule on a workload as expected (admin only)
+         * @description Records that the rule is expected on this asset, with a reason and a required expiry (at most 365 days away). It never hides an event or changes a score or a decision. A mark set on a signed-in session is confirmed and replaces any mark on the same rule. On an API key the mark is stored proposed, lasts at most 30 days, and does not count as expected until a person confirms it; it cannot replace a person's mark that has not lapsed (409). An API key may only propose a mark for a rule that has events on this asset in the last 7 days (400 otherwise), and not for a pod that belongs to a workload in the inventory: the 400 names the workload to mark. An asset holds at most 200 marks (409 beyond). A write also deletes the asset's unconfirmed proposals that lapsed more than 30 days ago; confirmed marks are never deleted that way. Every write gives the mark a new `revision`. The author is taken from the session. Audited, with the reason and, when it replaced a mark, that mark's status, author kind and author.
+         */
+        put: operations["setRuntimeEventExpected"];
+        post?: never;
+        /**
+         * Clear an expected mark (admin only, session only)
+         * @description Removes the mark on the rule, lapsed or not, but only the `revision` the caller read: a mark replaced since is a 409 and stays. An API key cannot clear (403): only a person on a signed-in session may. Audited from the row actually removed.
+         */
+        delete: operations["clearRuntimeEventExpected"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/assets/{id}/runtime-events/expected/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm a proposed expected mark (admin only, session only)
+         * @description Records that the signed-in admin vouches for the proposed mark they read. The request names its `revision`; if an agent replaced the proposal since (a different reason or expiry), nothing is confirmed and the answer is 409, so the person reviews the new one. Does not extend the expiry. An API key cannot confirm (403). A lapsed or missing mark is a 404. Audited, with the revision confirmed.
+         */
+        post: operations["confirmRuntimeEventExpected"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/assets/{id}/disk-scan": {
         parameters: {
             query?: never;
@@ -1684,7 +1788,7 @@ export interface paths {
         put?: never;
         /**
          * Create a new API key
-         * @description A key may not carry more privilege than its creator's role, and the scope must be one of read/write/admin/inventory. An inventory key may only submit package inventory (PUT /api/assets/{id}/package-inventory, PUT /api/package-inventory, MCP submit_package_inventory) and only an admin can create one. Every key expires: omit `expires_at` to get the maximum lifetime (API_KEY_MAX_LIFETIME_DAYS, default 90 days); an `expires_at` in the past or beyond the maximum is 400. Creating a key needs a session: a request authenticated with an API key gets 403, so a leaked key cannot mint successors. Requests made with a key act as the key's owner (audit identity is the owning user), with the key's scope capped at the owner's current role; a disabled owner's keys stop working.
+         * @description A key may not carry more privilege than its creator's role, and the scope must be one of read/write/admin/inventory/runtime_events. An inventory key may only submit package inventory (PUT /api/assets/{id}/package-inventory, PUT /api/package-inventory, MCP submit_package_inventory) and only an admin can create one. A runtime_events key may only deliver runtime sensor events (POST /api/runtime-events/{cluster}), reads nothing, and only an admin can create one. Every key expires: omit `expires_at` to get the maximum lifetime (API_KEY_MAX_LIFETIME_DAYS, default 90 days); an `expires_at` in the past or beyond the maximum is 400. Creating a key needs a session: a request authenticated with an API key gets 403, so a leaked key cannot mint successors. Requests made with a key act as the key's owner (audit identity is the owning user), with the key's scope capped at the owner's current role; a disabled owner's keys stop working.
          */
         post: operations["createAPIKey"];
         delete?: never;
@@ -1989,6 +2093,8 @@ export interface components {
             seed_id: string;
             max_depth: number;
             truncated: boolean;
+            /** @description Present only for a Kubernetes workload's outward walk: the number of its pods the reach was taken through. The assets are the workload, those pods and what they reach; 0 means the workload has no pods in the inventory. */
+            via_pods?: number;
             assets: components["schemas"]["Asset"][];
             edges: components["schemas"]["Edge"][];
         };
@@ -2072,6 +2178,134 @@ export interface components {
             /** @description Empty when known. byoa_incomplete, byoa_stale, unknown_release, or an asset.CVEGap* value such as no_advisory_source, advisory_source_disabled, eol_distro, no_source_package_names. */
             gap: string;
         };
+        RuntimeEventsResult: {
+            /** @description Objects in the request (matched + unmatched + ignored). */
+            accepted: number;
+            /** @description Stored and attached to an asset. */
+            matched: number;
+            /** @description Stored with no asset: the pod or workload is not in the inventory. */
+            unmatched: number;
+            /** @description Accepted and not stored (Tetragon process_exit, process_throttle, rate_limit_info, test). */
+            ignored: number;
+        };
+        /** @description The mark on this rule. Only a confirmed mark that has not lapsed makes the rule expected; a proposed mark is a suggestion, and a lapsed one is shown so people know the rule was once judged expected. */
+        RuntimeEventExpectedState: {
+            /** @description The asset the mark is stored on: the workload, for a mark a pod page inherits. Confirm, clear and edit act on this asset. */
+            asset_id: string;
+            /**
+             * Format: uuid
+             * @description Changes on every write to the mark. Confirm and clear name the revision they read and get 409 if it changed.
+             */
+            revision: string;
+            /** @enum {string} */
+            status: "confirmed" | "proposed";
+            reason: string;
+            set_by: string;
+            /** @enum {string} */
+            author_kind: "person" | "agent";
+            /** @description Who confirmed the mark. Absent while it is only proposed. For a mark a person set, the same person as set_by. */
+            confirmed_by?: string;
+            /** Format: date-time */
+            set_at: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** @description True when expires_at has passed. */
+            expired: boolean;
+        };
+        /** @description The newest sample of the rule. Free text from inside a workload, so untrusted. */
+        RuntimeEventSample: {
+            namespace?: string;
+            pod?: string;
+            container?: string;
+            image?: string;
+            node?: string;
+            binary?: string;
+            args?: string;
+            /** @description The sensor's message, or for a Tetragon probe a display line (the probe name and its arguments, a value with whitespace, `=` or a quote written as a quoted string). Display only: nothing is to be read back out of it. */
+            message?: string;
+            /** @description The probe a Tetragon probe event fired (function, tracepoint, symbol or USDT name). */
+            probe?: string;
+            /** @description The destination address of the first typed socket or sockaddr argument. Absent when the event has none. */
+            dest_addr?: string;
+            /** @description The destination port of that argument; absent when there is none. */
+            dest_port?: number;
+            /** @description The protocol of that socket argument as the sensor names it, such as IPPROTO_TCP. */
+            protocol?: string;
+            /** @description The path of the first typed file or path argument. */
+            path?: string;
+        };
+        RuntimeEventSummary: {
+            /** @enum {string} */
+            source: "falco" | "tetragon";
+            /** @description The Falco rule, or the Tetragon event kind. */
+            rule: string;
+            /** @description The most severe of the sensor's own priorities that any kept sample in the window states: the level the list is ordered and shown by. Absent when no sample states one (Tetragon). */
+            severity?: string;
+            /** @description The newest sample's priority, present only when it differs from `severity` (a rule lowered mid-window). */
+            latest_severity?: string;
+            /**
+             * Format: date-time
+             * @description The earliest kept sample.
+             */
+            first_seen: string;
+            /** Format: date-time */
+            last_seen: string;
+            /** @description Distinct hour buckets (of the window's 168) that kept a sample. Not an event count. */
+            active_hours: number;
+            /** @description Distinct UTC dates among the active hour buckets. The window's 168 hours can touch 8 dates, so this is not a count out of 7. */
+            active_days: number;
+            /** @description The distinct hours behind active_hours, oldest first: at most 168 UTC hour starts. */
+            active_hour_starts: string[];
+            expected?: components["schemas"]["RuntimeEventExpectedState"];
+            latest: components["schemas"]["RuntimeEventSample"];
+        };
+        UnmatchedRuntimeEvents: {
+            cluster: string;
+            window_days: number;
+            events: components["schemas"]["RuntimeEventSummary"][];
+            /** @description True when more groups exist than the 50 returned: the list is a lower bound. */
+            has_more: boolean;
+        };
+        AssetRuntimeEvents: {
+            asset_id: string;
+            /** @description The asset a new expected mark set from this page belongs on: this asset, or for a pod the workload that owns it when that workload is in the inventory. A mark on a pod's workload shows on the pod's page and each mark's own `asset_id` names where it is stored. */
+            mark_asset_id: string;
+            /** @description How far back the summaries look. */
+            window_days: number;
+            events: components["schemas"]["RuntimeEventSummary"][];
+            /** @description True when more rules exist than the 50 returned: the list is a lower bound. */
+            has_more: boolean;
+            /** @description False when the expected marks could not be read: no event then carries an `expected` object, which is not the same as nobody having marked it. Rules a person confirmed expected (not lapsed) come after all others. */
+            expectations_known: boolean;
+        };
+        SetRuntimeEventExpectedRequest: {
+            /** @enum {string} */
+            source: "falco" | "tetragon";
+            rule: string;
+            /** @description Why the rule is expected here, 1 to 500 characters. */
+            reason: string;
+            /**
+             * Format: date-time
+             * @description Required, in the future, at most 365 days away (30 on an API key).
+             */
+            expires_at: string;
+        };
+        RuntimeEventExpectedKey: {
+            /** @enum {string} */
+            source: "falco" | "tetragon";
+            rule: string;
+        };
+        RuntimeEventExpected: components["schemas"]["RuntimeEventExpectedKey"] & components["schemas"]["RuntimeEventExpectedState"];
+        ConfirmRuntimeEventExpectedRequest: {
+            /** @enum {string} */
+            source: "falco" | "tetragon";
+            rule: string;
+            /**
+             * Format: uuid
+             * @description The `expected.revision` of the proposal as read.
+             */
+            revision: string;
+        };
         /**
          * @description Why a volume has no trustworthy package inventory.
          * @enum {string}
@@ -2081,10 +2315,10 @@ export interface components {
             volume_ref: string;
             snapshot_id?: string;
             /**
-             * @description Where the snapshot came from. Absent when no snapshot was read.
+             * @description Where the snapshot came from. bundled_image is a disk image shipped with Vulngraph (the demo connector), not a cloud snapshot. Absent when no snapshot was read.
              * @enum {string}
              */
-            snapshot_source?: "reused" | "created" | "image_baseline";
+            snapshot_source?: "reused" | "created" | "image_baseline" | "bundled_image";
             encrypted: boolean;
             /** @description False: the disk was not read, so package_count is 0 and means nothing. */
             inventory_known: boolean;
@@ -3644,7 +3878,7 @@ export interface components {
             /** @description Connector type, for example aws, azure or gcp. */
             type: string;
             mode: components["schemas"]["DiskScanMode"];
-            /** @description The modes this connector type can be set to. gcp lists no create_snapshots. */
+            /** @description The modes this connector type can be set to. gcp and demo list no create_snapshots. */
             modes: components["schemas"]["DiskScanMode"][];
             /** @description Identifier of the dedicated disk scan principal; never a credential. */
             role?: string;
@@ -3950,7 +4184,7 @@ export interface components {
             };
         };
         /** @enum {string} */
-        APIKeyScope: "read" | "write" | "admin" | "inventory";
+        APIKeyScope: "read" | "write" | "admin" | "inventory" | "runtime_events";
         APIKey: {
             id: string;
             name: string;
@@ -4543,7 +4777,7 @@ export interface operations {
             query?: {
                 /** @description Max traversal hops (default 3). */
                 depth?: number;
-                /** @description Traversal direction: out (what this asset can reach, default), in (what can reach it), or both. */
+                /** @description Traversal direction: out (what this asset can reach, default), in (what can reach it), or both. For a Kubernetes workload (Deployment, StatefulSet, DaemonSet, Job), out is the reach of its pods (up to 5, found by owner in its namespace), taken through derived has_pod edges, and the response carries via_pods. truncated is then also set when the workload has more pods than are walked. */
                 direction?: "out" | "in" | "both";
             };
             header?: never;
@@ -4565,6 +4799,15 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+            /** @description A workload's pods could not be read, or walking them failed, so its reach was not measured. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     getAssetChanges: {
@@ -4668,6 +4911,191 @@ export interface operations {
                 };
             };
             429: components["responses"]["TooManyRequests"];
+        };
+    };
+    postRuntimeEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The cluster name as the Kubernetes connector stores it: 1 to 253 bytes of printable UTF-8 (a name containing `/` is sent as `%2F`). */
+                cluster: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": unknown;
+                "application/x-ndjson": unknown;
+            };
+        };
+        responses: {
+            /** @description Accepted. Stored events are counted as matched or unmatched; dropped ones as ignored. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeEventsResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description Body over 1 MiB. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            429: components["responses"]["TooManyRequests"];
+        };
+    };
+    getUnmatchedRuntimeEvents: {
+        parameters: {
+            query: {
+                /** @description The cluster name as the Kubernetes connector stores it: 1 to 253 bytes of printable UTF-8 (a name containing `/` is sent as `%2F`). */
+                cluster: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The cluster's unmatched event summaries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnmatchedRuntimeEvents"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getAssetRuntimeEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["IdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The asset's runtime event summaries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetRuntimeEvents"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    setRuntimeEventExpected: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["IdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetRuntimeEventExpectedRequest"];
+            };
+        };
+        responses: {
+            /** @description The stored mark. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeEventExpected"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    clearRuntimeEventExpected: {
+        parameters: {
+            query: {
+                source: "falco" | "tetragon";
+                rule: string;
+                /** @description The `expected.revision` of the mark as read. */
+                revision: string;
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["IdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cleared. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    confirmRuntimeEventExpected: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["IdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRuntimeEventExpectedRequest"];
+            };
+        };
+        responses: {
+            /** @description The confirmed mark. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeEventExpected"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     getAssetDiskScan: {

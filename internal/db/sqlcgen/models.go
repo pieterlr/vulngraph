@@ -519,6 +519,21 @@ type ReasoningCache struct {
 	BlastRadiusKnown bool
 }
 
+type RuntimeEventExpectation struct {
+	AssetID     string
+	Source      string
+	Rule        string
+	Reason      string
+	SetBy       string
+	AuthorKind  string
+	Status      string
+	SetAt       time.Time
+	ExpiresAt   time.Time
+	ConfirmedBy string
+	ConfirmedAt pgtype.Timestamptz
+	Revision    string
+}
+
 type SavedQuery struct {
 	ID              string
 	Name            string

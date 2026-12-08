@@ -4,12 +4,13 @@ import { useAsset, useBlastRadius, useFinding, useFindings, useAssetChanges } fr
 import type { Finding } from "../lib/api";
 import { BackLink, Card, Empty, ErrorNote, KevBadge, Loading, ScoreBadge, SeverityBadge } from "../components/ui";
 import { GraphView } from "../components/GraphView";
-import { GlobeIcon, providerClass, typeMetaFor } from "../lib/assetMeta";
+import { GlobeIcon, headerTypeLabel, providerClass, typeMetaFor } from "../lib/assetMeta";
 import { timeAgo as timeAgoBase, stripVersionSuffix } from "../lib/format";
 import { environmentLabel } from "../lib/environment";
 import { openAssistant } from "../lib/assistant";
 import { useAssetClassification, ClassificationBadges } from "../components/DataClassification";
 import { Notes } from "../components/Notes";
+import { RuntimeEvents, canReceiveRuntimeEvents } from "../components/RuntimeEvents";
 import { AssetChangeRows } from "../components/AssetChangeRows";
 import { DiskScanPanel, isDiskScanVM } from "../components/DiskScanPanel";
 
@@ -90,7 +91,7 @@ export function AssetDetail() {
                     <span className={`inline-flex rounded border px-1.5 py-0.5 font-medium uppercase ${providerClass(asset.data.provider)}`}>
                       {asset.data.provider}
                     </span>
-                    <span className="text-text-3">{meta.label || asset.data.type}</span>
+                    <span className="text-text-3">{headerTypeLabel(asset.data.type)}</span>
                     {internetFacing && (
                       <span className="inline-flex items-center gap-1 rounded border border-teal/30 bg-teal/10 px-1.5 py-0.5 font-medium uppercase text-teal">
                         <GlobeIcon className="h-3 w-3" /> internet-facing
@@ -163,6 +164,12 @@ export function AssetDetail() {
               <span className="mb-2 block text-[11px] uppercase text-text-3">Notes</span>
               <Notes subjectKind="asset" subjectId={id} />
             </Card>
+            {canReceiveRuntimeEvents(asset.data.type) && (
+              <Card className="md:col-span-2">
+                <span className="mb-2 block text-[11px] uppercase text-text-3">Runtime events</span>
+                <RuntimeEvents assetId={id} assetName={asset.data.name} />
+              </Card>
+            )}
           </div>
 
           {isDiskScanVM(asset.data.type) && <DiskScanPanel assetId={id} />}
@@ -206,6 +213,13 @@ export function AssetDetail() {
           </div>
           {blast.isLoading && <Loading />}
           {blast.isError && <ErrorNote message={(blast.error as Error).message} />}
+          {blast.data?.via_pods !== undefined && (
+            <p className="mb-2 text-[11px] text-text-3">
+              {blast.data.via_pods === 0
+                ? "This workload has no pods in the inventory, so there is nothing to walk."
+                : `Through its ${blast.data.via_pods} pod${blast.data.via_pods !== 1 ? "s" : ""}: a workload's own row has no outgoing edges, its pods do.`}
+            </p>
+          )}
           {blast.data && blast.data.assets.length <= 1 && (
             isIdentityAsset(asset.data?.type) ? (
               <div className="rounded-lg border border-border-subtle bg-surface p-4 text-[11px] text-text-2">
@@ -234,7 +248,11 @@ export function AssetDetail() {
             />
           )}
           {blast.data?.truncated && (
-            <p className="mt-2 text-[11px] text-text-3">Results truncated — showing the first reachable assets.</p>
+            <p className="mt-2 text-[11px] text-text-3">
+              {blast.data.via_pods !== undefined
+                ? "Results truncated — this workload has more pods than are walked, or a walk was cut short, so this is a lower bound."
+                : "Results truncated — showing the first reachable assets."}
+            </p>
           )}
         </>
       )}
