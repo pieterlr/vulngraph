@@ -7,8 +7,33 @@ contain breaking changes; they are called out in its entry.
 
 ## [Unreleased]
 
+### Added
+
+- Notes: short free-text context on an asset or a finding, such as "this bucket is public on
+  purpose". Every note expires (at most 365 days; an agent's at most 30), a subject holds at most
+  20, and an agent's note is stored proposed and shown as unconfirmed until an admin confirms it.
+  Notes appear in the asset investigation (`notes`, `notes_known`) and the finding context, in
+  the API (`/api/notes`) and to the assistants. They never change a score, a decision or a
+  suppression. The MCP `add_note` tool records a proposed note; the chat cannot write notes.
+  The asset and finding pages show a Notes section, with add, confirm and delete for admins.
+- The investigation chat can `investigate_resource` (the asset, its 25 highest-scoring findings as
+  compact rows with the number of findings read, a lower bound when `findings_count_at_least` is true, and the blast radius as id, name, type and risk score),
+  `search_assets` and `get_finding_context`, and `list_findings` takes a `resource_id` and
+  returns compact rows.
+- Each chat turn starts with an estate overview (open findings, graph readiness, connectors,
+  the last day's changes, suppressions); a section that could not be read is shown as not
+  measured, never as zero. MCP serves it as `get_estate_overview`.
+- `list_findings` and `investigate_resource` in the chat and over MCP carry each finding's
+  suppression state (suppressed, exception expired, or not known), and `get_finding_context`
+  carries the finding's own, so a silenced finding is not reported as an open problem.
+- The Anthropic backend caches the conversation prefix across the steps of a chat tool loop.
+
 ### Changed
 
+- Chat now writes its conversation to the provider's prompt cache, so recorded chat spend
+  includes cache writes. A price entry without `cache_write` charges them at twice the input
+  price; set `cache_write` in `LLM_PRICES` from your provider's price list to keep the
+  estimate accurate.
 - GuardDuty keeps detections with unidentified resources separate by provider event. EKS pod
   container detections use the cluster ARN. Legacy grouped findings can coexist until a
   complete connector and region listing reconciles them.

@@ -10,6 +10,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/alertctx"
 	"github.com/vulngraph/vulngraph/internal/app/apikey"
 	"github.com/vulngraph/vulngraph/internal/app/asset"
+	"github.com/vulngraph/vulngraph/internal/app/assetctx"
 	"github.com/vulngraph/vulngraph/internal/app/audit"
 	"github.com/vulngraph/vulngraph/internal/app/auth"
 	"github.com/vulngraph/vulngraph/internal/app/belief"
@@ -34,7 +35,9 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/loadset"
 	"github.com/vulngraph/vulngraph/internal/app/mcp"
 	"github.com/vulngraph/vulngraph/internal/app/memory"
+	"github.com/vulngraph/vulngraph/internal/app/note"
 	"github.com/vulngraph/vulngraph/internal/app/notify"
+	"github.com/vulngraph/vulngraph/internal/app/overview"
 	"github.com/vulngraph/vulngraph/internal/app/pkginv"
 	"github.com/vulngraph/vulngraph/internal/app/policy"
 	"github.com/vulngraph/vulngraph/internal/app/reasoncache"
@@ -349,6 +352,8 @@ func serve(ctx context.Context, getenv func(string) string) error {
 	// audit_events table, alongside every other audited human action.
 	suppressSvc := suppress.NewService(suppress.NewPGRepo(pool)).WithAudit(suppress.NewCHAuditRepo(ch)).
 		WithFindingGate(suppressAgentGate{findings: findingSvc})
+	// Notes are Postgres rows with the same audit trail.
+	noteSvc := note.NewService(note.NewPGRepo(pool)).WithAudit(note.NewCHAuditRepo(ch))
 	complianceCatalog, err := compliance.LoadCatalog(getenv("FRAMEWORKS_DIR"))
 	if err != nil {
 		return fmt.Errorf("serve: %w", err)
@@ -497,10 +502,14 @@ func serve(ctx context.Context, getenv func(string) string) error {
 		reasonCacheSvc,
 		signalRepo,
 	).WithSuppressions(suppressSvc) // detail toggle reflects the real suppression standing
+	findingCtxSvc.WithNotes(noteSvc)
 	// Alert context: resolves SIEM alert identifiers to assets and summarizes their
 	// graph context. Same blast provider as finding detail (Ladybug when available).
 	// Risk score is the Ladybug-served post-BFS one where a Ladybug tier holds the asset.
 	alertCtxSvc := alertctx.NewService(alertctx.NewCHRepo(ch), assetSvc, findingCtxBlast, findingSvc)
+	// Asset context for the assistants (MCP and chat): findings with their
+	// suppression standing, plus the blast radius.
+	assetCtxSvc := assetctx.NewService(assetSvc, findingSvc).WithSuppressions(suppressSvc).WithNotes(noteSvc)
 	var riskTiers []explore.Repo
 	if serveLadybug != nil {
 		riskTiers = append(riskTiers, serveLadybug)
@@ -637,6 +646,15 @@ func serve(ctx context.Context, getenv func(string) string) error {
 	}
 	liveAudit := executor.NewCHAuditRepo(ch)
 
+	graphStats := graphStatsSource(serveLadybug, ladybugRepo)
+	overviewSvc := overview.NewService(overview.Sources{
+		Findings:     findingSvc,
+		Graph:        graphStats,
+		Connectors:   connectorSvc,
+		Drift:        asset.NewDriftSource(assetCHRepo, pool),
+		Suppressions: suppressSvc,
+	})
+
 	var chatHandler *chat.Handler
 	if llmClient != nil {
 		chatLimits, err := chatLimitsFromEnv(getenv)
@@ -644,7 +662,12 @@ func serve(ctx context.Context, getenv func(string) string) error {
 			return fmt.Errorf("serve: %w", err)
 		}
 		chatSvc := chat.NewService(llmUsage.Client(llmClient, llmusage.PurposeChat), findingSvc, assetSvc, complianceSvc).
-			WithLimits(chatLimits)
+			WithLimits(chatLimits).
+			WithInvestigation(alertCtxSvc, assetCtxSvc).
+			WithAssetSearch(assetSvc).
+			WithFindingContext(findingCtxSvc).
+			WithFindingAnnotator(assetCtxSvc).
+			WithOverview(overviewSvc)
 		// Graph: run Cypher queries against Ladybug.
 		if cypherRunner != nil {
 			chatSvc = chatSvc.WithCypher(chatCypherAdapter{cypherRunner})
@@ -660,8 +683,6 @@ func serve(ctx context.Context, getenv func(string) string) error {
 	if approvalTokenSecret != "" {
 		governHandler.WithTokenSecret(approvalTokenSecret)
 	}
-
-	graphStats := graphStatsSource(serveLadybug, ladybugRepo)
 
 	addr := envOr(getenv, "ADDR", ":8080")
 	security, err := securityConfigFromEnv(ctx, getenv, addr, bypassAuth)
@@ -689,6 +710,7 @@ func serve(ctx context.Context, getenv func(string) string) error {
 		FindingCtx: findingctx.NewHandler(findingCtxSvc),
 		Belief:     belief.NewHandler(belief.NewService(belief.NewCHRepo(ch))),
 		Suppress:   suppress.NewHandler(suppressSvc),
+		Note:       note.NewHandler(noteSvc),
 		Respond: respond.NewHandler(respond.NewCHRepo(ch), findingSvc).
 			WithRepeatHotspots(repeatHotspotsAdapter(reasonCacheSvc)).
 			WithRemediationGuide(respond.RemediationGuideFunc(remediationGuide)),
@@ -697,8 +719,8 @@ func serve(ctx context.Context, getenv func(string) string) error {
 		Govern:     governHandler,
 		MCP: mcp.NewHandler(assetSvc, findingSvc, findingCtxSvc, complianceSvc, exploreSvc, cypherRunner, graphStats, suppressSvc, liveAWS, connectorSvc, executorSvc).
 			WithLiveRole(liveRole).WithAudit(liveAudit).WithAlertContext(alertCtxSvc).
-			WithResourceResolver(alertCtxSvc, assetSvc, findingSvc).
-			WithDriftAnalysis(driftAnalyses).WithPackageInventory(pkgInvSvc).
+			WithResourceResolver(alertCtxSvc, assetCtxSvc).WithFindingAnnotator(assetCtxSvc).WithNotes(noteSvc).
+			WithDriftAnalysis(driftAnalyses).WithPackageInventory(pkgInvSvc).WithEstateOverview(overviewSvc).
 			WithResourceRefresh(enqueuer, assetSvc, connectorSvc, auth.NewKeyedLimiter(1, 2)).
 			WithDiskScan(diskScanSvc, diskScanStamps{assets: assetSvc}),
 		DriftAnalysis: driftanalysis.NewHandler(driftAnalyses),

@@ -34,6 +34,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/app/kevwatch"
 	"github.com/vulngraph/vulngraph/internal/app/llmusage"
 	"github.com/vulngraph/vulngraph/internal/app/memory"
+	"github.com/vulngraph/vulngraph/internal/app/note"
 	"github.com/vulngraph/vulngraph/internal/app/notify"
 	"github.com/vulngraph/vulngraph/internal/app/pkginv"
 	"github.com/vulngraph/vulngraph/internal/app/policy"
@@ -79,6 +80,7 @@ func buildServer(t *testing.T) (*http.Server, func(email string) *http.Cookie) {
 	assetSvc := asset.NewService(asset.NewCHRepo(ch))
 	findingSvc := finding.NewService(finding.NewCHRepo(ch))
 	suppressSvc := suppress.NewService(suppress.NewPGRepo(pool)).WithAudit(suppress.NewCHAuditRepo(ch))
+	noteSvc := note.NewService(note.NewPGRepo(pool)).WithAudit(note.NewCHAuditRepo(ch))
 	complianceCatalog, err := compliance.LoadCatalog("")
 	require.NoError(t, err)
 
@@ -104,8 +106,9 @@ func buildServer(t *testing.T) (*http.Server, func(email string) *http.Cookie) {
 		Connector:     connector.NewHandler(connSvc, jobs.NewEnqueuer(insertClient)),
 		Finding:       finding.NewHandler(findingSvc, suppressSvc),
 		AlertCtx:      alertctx.NewHandler(alertctx.NewService(alertctx.NewCHRepo(ch), assetSvc, assetSvc, findingSvc)),
-		FindingCtx:    findingctx.NewHandler(findingctx.NewService(findingSvc, respond.NewReadService(assetSvc, findingSvc, assetSvc), reasoncache.NewService(reasoncache.NewPGRepo(pool)), enrich.NewSignalCHRepo(ch)).WithSuppressions(suppressSvc)),
+		FindingCtx:    findingctx.NewHandler(findingctx.NewService(findingSvc, respond.NewReadService(assetSvc, findingSvc, assetSvc), reasoncache.NewService(reasoncache.NewPGRepo(pool)), enrich.NewSignalCHRepo(ch)).WithSuppressions(suppressSvc).WithNotes(noteSvc)),
 		Suppress:      suppress.NewHandler(suppressSvc),
+		Note:          note.NewHandler(noteSvc),
 		Respond:       respond.NewHandler(respond.NewCHRepo(ch), findingSvc),
 		Refine:        respond.NewRefineHandler(respond.NewCHRepo(ch), findingSvc, nil),
 		Compliance:    compliance.NewHandler(compliance.NewService(findingSvc, compliance.NewCHInventory(ch), checks.Default(), connSvc).WithRequirements(complianceCatalog, findingSvc)),

@@ -3922,7 +3922,9 @@
         "module:internal/app/chat/handler.go",
         "module:internal/app/chat/limits.go",
         "module:internal/app/chat/live_gate.go",
+        "module:internal/app/chat/overview.go",
         "module:internal/app/chat/service.go",
+        "module:internal/app/chat/tools_assetctx.go",
         "module:internal/app/respond/contextpack.go",
         "module:internal/app/respond/cove.go",
         "module:internal/app/respond/domain.go",
@@ -4579,14 +4581,18 @@
       "status": "unmeasured",
       "entries": [
         "http:DELETE /api/findings/{id}/suppress",
+        "http:DELETE /api/notes/{id}",
         "http:GET /api/findings",
         "http:GET /api/findings/clusters",
         "http:GET /api/findings/cost-at-risk",
         "http:GET /api/findings/summary",
         "http:GET /api/findings/{id}",
+        "http:GET /api/notes",
         "http:POST /api/findings/{id}/resolve",
         "http:POST /api/findings/{id}/suppress",
         "http:POST /api/findings/{id}/suppress/review",
+        "http:POST /api/notes",
+        "http:POST /api/notes/{id}/confirm",
         "openapi:/api/findings",
         "openapi:/api/findings/clusters",
         "openapi:/api/findings/cost-at-risk",
@@ -4594,7 +4600,10 @@
         "openapi:/api/findings/{id}",
         "openapi:/api/findings/{id}/resolve",
         "openapi:/api/findings/{id}/suppress",
-        "openapi:/api/findings/{id}/suppress/review"
+        "openapi:/api/findings/{id}/suppress/review",
+        "openapi:/api/notes",
+        "openapi:/api/notes/{id}",
+        "openapi:/api/notes/{id}/confirm"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
@@ -5159,11 +5168,13 @@
       ],
       "status": "unmeasured",
       "entries": [
+        "mcp:add_note",
         "mcp:get_alert_context",
         "mcp:get_asset_context",
         "mcp:get_compliance",
         "mcp:get_disk_scan_status",
         "mcp:get_drift_analysis",
+        "mcp:get_estate_overview",
         "mcp:get_finding_context",
         "mcp:investigate_resource",
         "mcp:list_connectors",
@@ -5232,6 +5243,24 @@
         "module:internal/app/apikey/handler.go",
         "module:internal/app/apikey/repo.go",
         "module:internal/app/apikey/service.go"
+      ],
+      "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
+    },
+    {
+      "id": "read.assetctx",
+      "title": "read / assetctx",
+      "owner": "performance-assurance (#19)",
+      "weight": 3,
+      "rationale": "Frequent user work or substantial estate-wide query, API or processing cost.",
+      "budget": "interactive",
+      "scenarios": [
+        "interactive"
+      ],
+      "status": "unmeasured",
+      "entries": [
+        "module:internal/app/assetctx/domain.go",
+        "module:internal/app/assetctx/findings.go",
+        "module:internal/app/assetctx/service.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
@@ -5615,6 +5644,7 @@
         "module:internal/app/asset/domain_derivations.go",
         "module:internal/app/asset/drift.go",
         "module:internal/app/asset/drift_handler.go",
+        "module:internal/app/asset/drift_source.go",
         "module:internal/app/asset/environment.go",
         "module:internal/app/asset/handler.go",
         "module:internal/app/asset/hash.go",
@@ -5767,6 +5797,8 @@
         "module:internal/app/mcp/tools_drift.go",
         "module:internal/app/mcp/tools_inventory.go",
         "module:internal/app/mcp/tools_investigate.go",
+        "module:internal/app/mcp/tools_note.go",
+        "module:internal/app/mcp/tools_overview.go",
         "module:internal/app/mcp/tools_suppress.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
@@ -5790,6 +5822,26 @@
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
     {
+      "id": "read.note",
+      "title": "read / note",
+      "owner": "performance-assurance (#19)",
+      "weight": 3,
+      "rationale": "Frequent user work or substantial estate-wide query, API or processing cost.",
+      "budget": "interactive",
+      "scenarios": [
+        "interactive"
+      ],
+      "status": "unmeasured",
+      "entries": [
+        "module:internal/app/note/domain.go",
+        "module:internal/app/note/handler.go",
+        "module:internal/app/note/repo.go",
+        "module:internal/app/note/service.go",
+        "module:internal/app/note/view.go"
+      ],
+      "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
+    },
+    {
       "id": "read.notify",
       "title": "read / notify",
       "owner": "performance-assurance (#19)",
@@ -5807,6 +5859,24 @@
         "module:internal/app/notify/service.go",
         "module:internal/app/notify/slack.go",
         "module:internal/app/notify/webhook.go"
+      ],
+      "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
+    },
+    {
+      "id": "read.overview",
+      "title": "read / overview",
+      "owner": "performance-assurance (#19)",
+      "weight": 3,
+      "rationale": "Frequent user work or substantial estate-wide query, API or processing cost.",
+      "budget": "interactive",
+      "scenarios": [
+        "interactive"
+      ],
+      "status": "unmeasured",
+      "entries": [
+        "module:internal/app/overview/domain.go",
+        "module:internal/app/overview/service.go",
+        "module:internal/app/overview/text.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
@@ -5941,6 +6011,7 @@
         "module:internal/db/sqlcgen/load_set.sql.go",
         "module:internal/db/sqlcgen/memory.sql.go",
         "module:internal/db/sqlcgen/models.go",
+        "module:internal/db/sqlcgen/note.sql.go",
         "module:internal/db/sqlcgen/osv_malfeed_watermark.sql.go",
         "module:internal/db/sqlcgen/osv_scanned.sql.go",
         "module:internal/db/sqlcgen/pattern_verdicts.sql.go",
@@ -5988,6 +6059,7 @@
         "migration:migrations/postgres/00018_quarantined_pod_candidates.sql",
         "migration:migrations/postgres/00019_cloudflare_connector.sql",
         "migration:migrations/postgres/00020_oci_connector.sql",
+        "migration:migrations/postgres/00021_notes.sql",
         "module:internal/migrate/migrate.go",
         "module:internal/migrate/scanner.go",
         "module:internal/migrate/status.go"

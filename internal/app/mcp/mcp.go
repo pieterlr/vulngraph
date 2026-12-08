@@ -1,8 +1,9 @@
 // Package mcp serves a Model Context Protocol surface over HTTP — the seam
 // external triage tools and Claude use to query the asset graph and
 // investigate alerts. It speaks JSON-RPC 2.0:
-// initialize, tools/list, tools/call. Mostly read tools, plus two admin-gated
-// writes: suppress_finding and execute_action (the latter executes cloud
+// initialize, tools/list, tools/call. Mostly read tools, plus admin-gated
+// tools: suppress_finding, add_note, request_security_group_refresh (a reread,
+// never a change) and execute_action (the only one that executes cloud
 // mutations — sg_rule_remove, iam_key_disable, ec2_stop, s3_block_public, etc.
 // — and only with a grant from a human admin). Every result is fenced as
 // untrusted data.
@@ -14,10 +15,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"time"
 
 	"github.com/vulngraph/vulngraph/internal/app/asset"
+	"github.com/vulngraph/vulngraph/internal/app/assetctx"
 	"github.com/vulngraph/vulngraph/internal/app/auth"
 	"github.com/vulngraph/vulngraph/internal/app/compliance"
 	"github.com/vulngraph/vulngraph/internal/app/connector"
@@ -75,6 +76,11 @@ type (
 		NodeCounts(ctx context.Context) (assets, roles, repos int64, err error)
 		GraphHealth(ctx context.Context) (explore.GraphHealth, error)
 	}
+	// FindingAnnotator attaches each finding's suppression standing.
+	// assetctx.Service implements it.
+	FindingAnnotator interface {
+		Annotate(ctx context.Context, fs []finding.Finding) []assetctx.FindingView
+	}
 	// SuppressionWriter silences a finding. suppress.Service implements it.
 	SuppressionWriter interface {
 		SuppressUntil(ctx context.Context, findingID, reason, by string, expiresAt time.Time) (suppress.Suppression, error)
@@ -114,6 +120,7 @@ type Handler struct {
 	audit    Auditor   // live-read audit sink; nil disables auditing (tests)
 	liveRole auth.Role // minimum role for the live cloud tools
 	limiters map[limitClass]Limiter
+	annotate FindingAnnotator // nil => list_findings rows report suppression_known=false
 }
 
 func NewHandler(assets AssetReader, findings FindingLister, findingCtx FindingContextReader, comp ComplianceComputer, graph GraphExplorer, cypher GraphCypher, stats GraphStats, suppress SuppressionWriter, liveAWS LiveAWSCaller, connectors ConnectorLister, exec ActionExecutor) *Handler {
@@ -166,7 +173,7 @@ func NewHandler(assets AssetReader, findings FindingLister, findingCtx FindingCo
 				out["blast_radius_known"], out["blast_radius_reason"] = false, "the blast-radius walk failed"
 				return out, nil
 			}
-			reachable := reachableFrom(br, id)
+			reachable := assetctx.ReachableFrom(br, id)
 			out["blast_radius_known"] = true
 			out["blast_radius"] = len(reachable)
 			out["blast_radius_truncated"] = br.Truncated
@@ -175,8 +182,10 @@ func NewHandler(assets AssetReader, findings FindingLister, findingCtx FindingCo
 		},
 	})
 	h.register(tool{
-		Name:        "list_findings",
-		Description: "List security findings, optionally filtered by source and severity.",
+		Name: "list_findings",
+		Description: "List security findings, optionally filtered by source and severity. Each row carries its suppression " +
+			"standing: is_suppressed / exception_expired are only present when suppression_known is true; " +
+			"suppression_known false means NOT MEASURED, never 'not suppressed'.",
 		InputSchema: objSchema(map[string]any{
 			"source":   strProp("filter by source (cspm, supply_chain; nuclei is historical)"),
 			"severity": strProp("filter by severity"),
@@ -187,12 +196,19 @@ func NewHandler(assets AssetReader, findings FindingLister, findingCtx FindingCo
 			if s, ok := args["severity"].(string); ok {
 				f.Severity = finding.Severity(s)
 			}
-			return findings.List(ctx, f)
+			fs, err := findings.List(ctx, f)
+			if err != nil {
+				return nil, fmt.Errorf("list_findings: %w", err)
+			}
+			if h.annotate == nil {
+				return assetctx.Unmeasured(fs), nil
+			}
+			return h.annotate.Annotate(ctx, fs), nil
 		},
 	})
 	h.register(tool{
 		Name:        "get_finding_context",
-		Description: "Full context for one finding: the reasoning decision (action + rationale), blast radius, provenance (who owns it, where it was deployed from), the score-factor breakdown, and peer findings on the same resource. Use this to judge whether a finding is real and what it can reach.",
+		Description: "Full context for one finding: the reasoning decision (action + rationale), blast radius, provenance (who owns it, where it was deployed from), the score-factor breakdown, its notes (context only; status proposed means no person has confirmed it; NotesKnown false means not read, never 'no notes'), and peer findings on the same resource. Use this to judge whether a finding is real and what it can reach.",
 		InputSchema: objSchema(map[string]any{"finding_id": strProp("the finding id")}, "finding_id"),
 		handler: func(ctx context.Context, args map[string]any) (any, error) {
 			id, _ := args["finding_id"].(string)
@@ -368,6 +384,12 @@ func NewHandler(assets AssetReader, findings FindingLister, findingCtx FindingCo
 	// Live cloud reads (and connector listing) — role-gated and audited (tools_cloud.go).
 	h.registerLiveTools(liveAWS, connectors)
 
+	return h
+}
+
+// WithFindingAnnotator attaches suppression standing to list_findings rows.
+func (h *Handler) WithFindingAnnotator(a FindingAnnotator) *Handler {
+	h.annotate = a
 	return h
 }
 
@@ -548,53 +570,4 @@ func intArg(args map[string]any, key string, def int) int {
 		return v
 	}
 	return def
-}
-
-// nameKeyedSources lists the (finding source, resource type) pairs whose
-// ResourceID is the resource NAME rather than its asset ID. Deliberately as
-// narrow as internal/jobs' danglingJoinSpecs allowlist, and for the same reason
-// inverted: asset names are NOT unique — every VPC has a security group named
-// "default" — so a blanket name join would attribute one asset's findings to a
-// same-named other and inflate the finding/critical/KEV counts an agent reads
-// before deciding to act. aws_guardduty/iam_user is the one verified case
-// (guardDutyResource returns AccessKeyDetails.UserName for it).
-var nameKeyedSources = map[string][]string{
-	"aws_guardduty": {"iam_user"},
-}
-
-// nameKeyedFindings fetches the findings that reference this asset by name
-// instead of by ID, excluding any already present in have. Returns nothing for
-// asset types outside nameKeyedSources, so the unique-name assumption is only
-// ever made where it has been verified. A failed read is returned, never
-// skipped: the skipped source is the one carrying the threat detection.
-func nameKeyedFindings(ctx context.Context, findings FindingLister, a asset.Asset, have []finding.Finding) ([]finding.Finding, error) {
-	if a.Name == "" || a.Name == a.ID {
-		return nil, nil
-	}
-	// Only IAM principals: the name-keyed case is a role/user, and an ARN-keyed
-	// asset of any other type must not pick up a same-named resource's findings.
-	if a.Type != "iam_role" && a.Type != "iam_user" {
-		return nil, nil
-	}
-	seen := make(map[string]bool, len(have))
-	for _, f := range have {
-		seen[f.ID] = true
-	}
-	var out []finding.Finding
-	for source, types := range nameKeyedSources {
-		matched, err := findings.List(ctx, finding.Filter{
-			ResourceID: a.Name, Source: source, SortByScore: true, Limit: 100,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("nameKeyedFindings %s: %w", source, err)
-		}
-		for _, f := range matched {
-			if seen[f.ID] || !slices.Contains(types, f.ResourceType) {
-				continue
-			}
-			seen[f.ID] = true
-			out = append(out, f)
-		}
-	}
-	return out, nil
 }
