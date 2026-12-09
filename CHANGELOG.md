@@ -9,6 +9,16 @@ contain breaking changes; they are called out in its entry.
 
 ### Added
 
+- Deeper Cloudflare coverage. An Access application now carries its policies in precedence order
+  (decision and the kinds of selector in include, exclude and require; no selector values are stored),
+  with three checks: `cloudflare-access-bypass-everyone`, `cloudflare-access-allow-everyone` and
+  `cloudflare-access-no-policies`. A policy read that fails leaves the application unevaluated and the
+  sync partial, and a selector kind the collector does not model leaves the check unknown. Cloudflare
+  DNS records get the dangling-record checks Route 53 and Cloud DNS records have
+  (`cloudflare-dns-cname-takeover-risk`, `cloudflare-dns-wildcard-cname-takeover-risk`). With
+  `include_tunnels`, the connector inventories Cloudflare Tunnels with their status and public-hostname
+  ingress rules, and links a DNS record that points at a tunnel to it; this needs an account-scoped
+  Cloudflare Tunnel read permission ([connecting](docs/connecting.md#cloudflare-dns)).
 - Oracle Cloud posture checks mapped control by control to the CIS Oracle Cloud Infrastructure
   Foundations Benchmark 3.1.2: 43 checks across IAM policies, local-user MFA, API key, secret
   key and auth token age, security list and network security group exposure, the default security
