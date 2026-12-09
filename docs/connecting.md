@@ -184,6 +184,16 @@ A successful sync records the zone, its DNS records and a `member_of_zone`
 edge per record. The collector checks that Cloudflare returns the configured
 account before reading any records.
 
+To read every zone the token can list in the account, leave `zone_id` empty and
+set the optional field `discovery_mode` to `account`; give the token **Zone
+Read** and **DNS Read** on all the zones you want, or on all zones in the
+account. Set either `zone_id` or `discovery_mode`, never both. Asset ids are
+the same in both modes, so a connector switched between them does not
+duplicate or rename anything. Zones the token cannot list are not read. A failed zone
+list fails the sync. A zone whose DNS records cannot be read is kept as a zone
+asset without records, the other zones are still collected and the sync is
+marked partial, so nothing is retired because of it.
+
 For a CNAME, inspect the target and the reported `proxied` flag. These
 describe DNS configuration. Determining who can reach the application also
 requires its Access policy, tunnel routes and origin configuration, which the
@@ -200,12 +210,19 @@ record whose target no longer exists.
 
 ### Cloudflare Access applications
 
-Set the optional connector field `include_access_apps` to `true` and grant an
-accepted read permission such as **Access: Apps and Policies Read** for the
-selected zone. The collector reads the zone's Access applications and each
-application's policies on every sync. A denied or incomplete application list
-fails that sync. Leave the field empty to run the DNS-only collector with its
-existing permissions.
+Set the optional connector field `include_access_apps` to `true` and grant
+**Access: Apps and Policies Read** at both scopes: for each zone read, and for
+the account (an account-scoped permission, like Cloudflare Tunnel Read below).
+The collector reads each zone's Access applications, the account's Access
+applications and each application's policies on every sync, and keeps an
+application listed at both scopes once, under its zone-level asset id.
+Applications created at account level, which a zone's list does not show, are
+stored as `cloudflare:access_app:<account-id>:<application-id>` with metadata
+`scope` set to `account`. A denied or incomplete zone application list fails that sync
+(in account discovery it marks the sync partial and skips that zone). A denied or
+incomplete account-level list marks the sync partial, so a token that predates the
+account permission keeps syncing; grant it to see the account-level applications.
+Leave the field empty to run the DNS-only collector with its existing permissions.
 
 Query assets of type `cloudflare_access_app` for the application ID, name, zone
 and configured public destinations. Each destination retains its URI and
@@ -247,8 +264,49 @@ the sync partial. Connector addresses are not stored.
 
 A DNS record that CNAMEs to `<tunnel-id>.cfargotunnel.com` gets a `dns_points_to`
 edge to that tunnel when the tunnel is in the inventory. The edge records DNS
-configuration. It does not show that the origin is reachable from the internet, and
-no check grades tunnels as exposed.
+configuration. It does not show that the origin is reachable from the internet.
+
+### Which Access application covers a hostname
+
+When both `include_access_apps` and `include_tunnels` are on, each tunnel ingress
+rule with a hostname, and each proxied A, AAAA or CNAME record, is matched against
+the Access applications' public destinations. The result is stored as metadata, not
+as a graph edge: `access_coverage` (`covered`, `none` or `unknown`) and
+`access_application_ids`. On a tunnel the fields sit inside each rule of `ingress`; on a
+record they are metadata of the record. The ids list every application with a matching
+destination, ordered by fewer hostname wildcards, then longer literal path, then id.
+That order does not identify which application Cloudflare applies to a given request.
+Matching follows
+[Cloudflare's rules](https://developers.cloudflare.com/cloudflare-one/policies/access/app-paths/):
+a wildcard in a hostname covers one label only, so `*.example.com` covers neither
+`example.com` nor `a.b.example.com`.
+
+`covered` means at least one application whose destination matches the hostname covers
+all of its paths. It stays `covered` even when another Access list or policy read failed,
+because an application that was read is positive evidence. It says an application
+exists, not that its policy keeps people out: read the application's `policies` for that.
+`none` means no destination of any application matches the hostname, every Access list
+and policy read succeeded, and no application kind or destination was skipped as
+unmodeled. Everything else is `unknown`: a hostname containing a wildcard (a wildcard
+record or ingress rule also serves deeper names than a one-label destination covers),
+an application with only a path-limited destination (a tunnel rule's path is a regular
+expression, so the join does not compare it with an Access path), a destination the
+collector does not parse (a port, a query, two wildcards in one label), an application
+whose response carried no routing fields, an application kind such as `ssh` or `vnc` that
+can also secure a hostname, and no match when any Access read was partial (a denied
+account-level list, a failed zone list, a policy read that failed). In a sync where a
+zone's Access list failed, the account-level list is not stored, so an application never
+changes its asset id between syncs.
+
+| Check | Fires when |
+| --- | --- |
+| `cloudflare-tunnel-hostname-no-access-application` | A remotely managed tunnel has an ingress rule with a hostname and an HTTP(S), `unix:` or `unix+tls:` origin, and the hostname is `none`. Low severity: an origin can enforce its own authentication, so it is a prompt to verify, not proof the origin is exposed. |
+
+A tunnel with one `none` hostname fires even if its other hostnames are `unknown`. With
+no `none` hostname the check is unknown when the ingress was not read, Access
+applications were not collected, a web hostname is `unknown`, or a hostname's service
+kind is not recognised. The check skips the catch-all `http_status` rule, `hello_world`,
+and the non-HTTP `ssh`, `rdp`, `tcp`, `smb`, `bastion` and `socks-proxy` services.
 
 [Cloudflare Access applications API](https://developers.cloudflare.com/api/resources/zero_trust/subresources/access/subresources/applications/methods/list/)
 · [Access policies](https://developers.cloudflare.com/api/resources/zero_trust/subresources/access/subresources/applications/subresources/policies/methods/list/)
