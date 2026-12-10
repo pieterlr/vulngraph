@@ -213,6 +213,8 @@ type fakeCloud struct {
 	created         int
 	deleted         []string
 	released        int
+	opens           int
+	releasedIDs     []string
 	listCalls       int
 	waitCalls       int
 	changed         []engine.Extent
@@ -241,8 +243,9 @@ func (c *fakeCloud) WaitCompleted(context.Context, engine.Snapshot) error {
 	return c.waitErr
 }
 
-func (c *fakeCloud) Release(_ context.Context, ins DiskOptIns, _ engine.Snapshot) error {
+func (c *fakeCloud) Release(_ context.Context, ins DiskOptIns, snap engine.Snapshot) error {
 	c.released++
+	c.releasedIDs = append(c.releasedIDs, snap.ID)
 	if ins.Read.Valid() {
 		c.revokes++
 	}
@@ -261,6 +264,7 @@ func (p fakeProvider) ListReusable(context.Context, engine.VolumeRef) ([]engine.
 }
 
 func (p fakeProvider) Open(context.Context, engine.Snapshot) (engine.BlockSource, error) {
+	p.c.opens++
 	if p.ins.Read.Valid() {
 		p.c.grants++ // the Azure-style read grant is taken before the bytes are read
 	}

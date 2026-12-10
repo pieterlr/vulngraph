@@ -104,6 +104,9 @@ contain breaking changes; they are called out in its entry.
 
 ### Changed
 
+- `POST /api/mcp` accepts request bodies up to 4 MiB plus 64 KiB (was 1 MiB), so
+  `submit_package_inventory` takes the same inventory size as the REST routes. The larger cap applies to
+  every MCP tool call.
 - Chat now writes its conversation to the provider's prompt cache, so recorded chat spend
   includes cache writes. A price entry without `cache_write` charges them at twice the input
   price; set `cache_write` in `LLM_PRICES` from your provider's price list to keep the
@@ -123,6 +126,10 @@ contain breaking changes; they are called out in its entry.
   stalled run (`.../execution/mark-failed`) take a signed-in session. An API key or agent access
   token gets 403, including as the second admin of another admin's request
   ([ADR 087](docs/adr/087-no-autonomous-remediation.md#second-admin-is-a-signed-in-person)).
+- Breaking: creating, changing or deleting an alert channel (`POST /api/alerts/channels`,
+  `PUT`/`DELETE /api/alerts/channels/{id}`) takes a signed-in session; an API key or agent access
+  token gets 403, so a key cannot mute alerting or register a webhook that outlives it. Sending a
+  test message still works with an admin key.
 - Breaking: creating a connector (`POST /api/connectors`) takes a signed-in session; an API key or
   agent access token gets 403. `graph bootstrap` needs an admin's session token in
   `GRAPH_ADMIN_TOKEN` (`graph user token`), not an API key.
@@ -151,6 +158,65 @@ contain breaking changes; they are called out in its entry.
 
 ### Fixed
 
+- A disabled user signing in through oauth2-proxy gets 403 `account disabled`, as on the IAP and
+  Okta paths, instead of a 401 that sent the browser back through the proxy sign-in.
+- Workload-token exchange (`POST /api/auth/agent-token`) refuses a token whose header names a `typ`
+  other than `JWT` or `JOSE` (RFC 8725 section 3.11), such as an `at+jwt` access token the issuer
+  signs with the same keys. Tokens with no `typ`, as Kubernetes service-account tokens are, still pass.
+- oauth2-proxy ID-token verification applies the issuer's https rule (plain http only for loopback)
+  to the `jwks_uri` discovery names and to every redirect while fetching discovery and keys, so an
+  https URL redirecting to plain http is refused. Workload-token key fetches refuse a redirect off
+  https whichever HTTP client the verifier is given.
+- oauth2-proxy with ID-token verification checks the email domain, the Google `hd` claim and
+  `OIDC_REQUIRED_GROUPS` against the token on every request, not only when a session starts. A user
+  the token no longer shows as admitted has the session ended (an `auth.logout` row with reason
+  `proxy_access_revoked`) and gets the refusal a fresh sign-in would.
+- The per-user LLM budgets count spend whose ledger write failed, as the global budget already did, so
+  a failing ledger no longer lets one user spend past their daily or monthly cap.
+- Package inventory: a key's request budget (120 a minute) is checked before the body is decoded, and
+  the per-asset budget is charged only on the asset the identifier resolved to, so varying `asset_id`
+  no longer buys fresh buckets. Refused submissions write at most three audit rows a minute per caller
+  and reason, so a viewer repeating a refused request cannot flood `audit_events`.
+- Notes: agent-written notes are capped at 5000 unexpired across every subject (409 beyond), so a
+  key cannot spread notes over any number of subject ids, and a daily worker job (`note_purge`)
+  deletes expired notes.
+- Alert channels: an update carrying the other type's secret (`webhook_url` on a Slack channel) is
+  refused with 400 instead of replacing the stored secret; a test send that fails before delivery
+  answers a generic 500 instead of echoing the internal error; and a webhook blocked as an internal
+  address no longer names the resolved address in `last_error`.
+- The chart's bundled Postgres and ClickHouse pods no longer mount a Kubernetes service-account token.
+  They never call the Kubernetes API; the worker is now the only chart workload that mounts one.
+- Disk scanning resolves a symlink to `/` to the image root. It resolved to the directory holding the
+  link, so `etc/link -> /` read as `etc`. A symlink with an empty target now reads as absent.
+- Terraform scanning never evaluates `for` expressions. Nested literal `for` expressions expand
+  exponentially, so a few hundred bytes in a repository's `.tf` could keep the scan busy for hours. An
+  attribute containing one is left unknown, as one that references a variable already is, and no check
+  raises an issue on it.
+- Container image scans decode zstd layers with a 64 MiB window cap and one decoder goroutine. The
+  registry library's default decoder accepted the 512 MiB maximum, which a layer's frame header alone
+  could make the scanner allocate. A layer declaring a larger window is reported as unreadable and the
+  scan as incomplete.
+- Container image scans cap the tar entries and language packages one image walk holds. Only the bytes
+  kept were capped, so an image of millions of empty entries or empty gemspecs could grow the walk
+  without bound inside the stream cap. Past the entry cap the walk stops and the scan is reported
+  incomplete; past the package cap the remaining language packages are reported as a language gap.
+- An incremental Azure disk scan revokes the read access it took on the previous snapshot. Comparing two
+  snapshots grants read access on both, and only the snapshot being scanned was revoked, leaving the
+  base snapshot's one-hour read SAS live.
+- Disk scanning never opens an existing snapshot larger than the volume cap. The cap was checked only
+  before creating a snapshot, so a listed snapshot of an oversize volume was opened, and opening an EBS
+  snapshot lists every block. Such a snapshot is now recorded as the `over_cap` gap.
+- Terraform state values that are not cloud identifiers are no longer stored. The state ingest kept
+  every declared resource's state `id` as `target_id` on its `declared_tf_resource` row, and for
+  `random_string`, `random_id`, `random_integer`, `random_uuid` and `random_pet` that id is the
+  generated value itself, so a generated password or suffix could be stored and read by any signed-in
+  user through `GET /api/assets/{id}`, the chat `get_asset` tool or the MCP `get_asset_context` tool.
+  The id is now kept only for the Terraform types whose id names a cloud resource Vulngraph joins to,
+  and IaC declaration rows read as not found through those paths. ClickHouse migration 00008 deletes
+  every `declared_tf_resource` row that carries a `target_id`, and the `meta:target_id` change-log
+  entries of those rows; the next GitHub sync rebuilds the rows that still belong. If you read Terraform
+  state with an earlier build, treat any generated value in it as exposed to your signed-in users and
+  rotate it.
 - GCP and Azure executor actions stay inside their connector's project and subscription. A
   `project` or `subscription_id` that differs from the connector's is refused, and
   `gcp_sa_key_disable` takes a bare key id (built into the full name in the connector's project) or

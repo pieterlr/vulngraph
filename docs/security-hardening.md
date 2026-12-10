@@ -96,9 +96,12 @@ Settings → Users.
   one of these groups (from the same sources as `OIDC_ADMIN_GROUPS`), or it is
   refused with 403. Google and IAP send no groups, and shared-secret
   oauth2-proxy sends none without `OAUTH2_PROXY_TRUST_GROUPS=true`, so with it
-  set they admit nobody. It is checked when a session starts: someone removed
-  from the group keeps a session they already hold until it expires (7 days)
-  or `POST /api/users/{id}/revoke-sessions` ends it. Password login is not
+  set they admit nobody. It is checked when a session starts, and with
+  oauth2-proxy ID-token verification on every request too: each request
+  carries a fresh token, so someone the token no longer shows in the group (or
+  in an allowed domain or Workspace) has the session ended and is refused.
+  Elsewhere someone removed from the group keeps a session they already hold
+  until it expires (7 days) or `POST /api/users/{id}/revoke-sessions` ends it. Password login is not
   gated, and it changes no role. You can also restrict who may obtain a token
   at the IdP (Okta "assignment required", a Workspace OU behind IAP).
 
@@ -122,7 +125,9 @@ last active admin). That deletes their sessions in the same transaction
 (`auth.user_disable` records how many). Their API keys are not deleted: they
 stay in the database and every request with one is refused while the user is
 disabled, because key lookup skips disabled owners. Re-enabling the user
-(`{"disabled": false}`) brings back every key that has not expired.
+(`{"disabled": false}`) brings back every key that has not expired. A disabled
+user signing in again through Google, Okta, IAP or oauth2-proxy gets 403
+`account disabled`.
 `DELETE /api/users/{id}` removes the user with their sessions and API keys;
 prefer disabling, because audit rows refer to users by id. Add the disable step
 to your offboarding runbook (or script it from IdP events), and lower
@@ -192,6 +197,9 @@ its platform's OIDC token for a `gpa_` access token ([agent access](agent-access
   and are never used once they are two hours old, so a key the issuer revoked stops working within that
   bound even while the issuer is unreachable (this applies to the oauth2-proxy ID-token path too). A JWK
   that declares an `alg` is used only for that algorithm, and an EC key only for the ES algorithm of its curve.
+  A token whose header carries a `typ` other than `JWT` (or `JOSE`), such as an `at+jwt` access token or a
+  `logout+jwt` logout token signed with the same keys, is refused; a token with no `typ` (Kubernetes
+  service-account tokens) is accepted.
 - Failed exchanges for a registered identity write an `agent_identity.exchange_failed` row, at most 10 per
   identity per minute per `serve` process. Anyone who knows an identity's issuer, audience and subject can send
   it bad tokens, so the rest are logged and counted, and the next row written carries `suppressed_failures`.
@@ -222,7 +230,8 @@ serve's port to the ingress controller and the node CIDRs. Without Helm
 list `Authorization` in `nginx.ingress.kubernetes.io/auth-response-headers`.
 Vulngraph verifies the token's signature against the issuer's published keys
 (discovery → `jwks_uri`, fetched over https; plain http is accepted only for a
-loopback issuer), the issuer (compared exactly as configured, trailing slash
+loopback host, and the same rule applies to the `jwks_uri` discovery names and
+to every redirect), the issuer (compared exactly as configured, trailing slash
 included), the audience (oauth2-proxy's client id), `azp` when present or when
 there are several audiences, and expiry, with 30 seconds of clock-skew leeway.
 Email, `sub` and `groups` then come **only** from the token;
@@ -360,6 +369,11 @@ key and the route:
 - `PUT /api/connectors/{id}/disk-scan`: a key cannot opt a connector into reading, or creating
   snapshots of, VM disks.
 - `PUT /api/policy`: a key cannot loosen the approval policy.
+- `POST /api/alerts/channels`, `PUT`/`DELETE /api/alerts/channels/{id}`: a key
+  cannot mute alerting (disable, narrow or delete a channel) or register an
+  endpoint, such as a webhook URL, that keeps receiving alerts after the key is
+  revoked. Sending a test message (`POST /api/alerts/channels/{id}/test`) stays
+  open to an admin key: it changes nothing.
 - `POST /api/notes/{id}/confirm` and `DELETE /api/notes/{id}`: a key cannot
   vouch for a note or remove one a person wrote. A note a key adds is stored
   as proposed ([Notes](notes.md)).
@@ -392,8 +406,7 @@ days).
 
 Other admin writes stay open to an admin key, audited where the
 [audit trail](#what-is-recorded) says so: connector sync and
-connection test; alert channels (including repointing a webhook channel);
-saved queries; intel domains and phishing
+connection test; alert channel test messages; saved queries; intel domains and phishing
 triage; unsuppressing; decision refinement. Give agents read-scoped keys
 unless they need one of these.
 
@@ -889,7 +902,7 @@ command) logs `AUDIT WRITE FAILED` at error level: alert on that line. The
 | `auth.token_issue` | `user` | `graph user token` | `email`, `role`, `expires_at` |
 | `auth.login` | `user` | a session starts: a password sign-in, or a Google, Okta, IAP or oauth2-proxy sign-in (actor: the user) | `email`, `method` (`password`, `oidc` with `issuer`, or `oauth2_proxy`); `totp` (enrolled) for a password sign-in |
 | `auth.login_failed` | `user` (`target_id` the account the sign-in matched, or empty; an SSO refusal names one only for `disabled` and `identity_mismatch`, since its domain, hosted-domain, group and verified-email gates refuse before any account is looked up) | a refused password sign-in, whatever the failed factor; a Google or Okta callback, IAP or oauth2-proxy sign-in refused after the identity provider vouched for the identity (actor `unknown`) | `method` (`password`, `google`, `okta`, `iap`, `oauth2_proxy`), `reason` (`unknown_email`, `wrong_password`, `disabled`, `admin_totp_required`, `wrong_or_missing_totp`, `totp_replayed`, `email_unverified`, `domain_not_allowed`, `hosted_domain_not_allowed`, `required_group_missing`, `identity_mismatch`), `email` as typed or asserted (left out, with `email_malformed: true`, when it is not an email address) |
-| `auth.logout` | `user` | `POST /api/auth/logout` with a session cookie, or an oauth2-proxy session replaced because the proxy now vouches for someone else | `reason` (`sign_out`, `proxy_identity_changed`) |
+| `auth.logout` | `user` | `POST /api/auth/logout` with a session cookie, an oauth2-proxy session replaced because the proxy now vouches for someone else, or one ended because its ID token no longer passes the domain, `hd` or group gate | `reason` (`sign_out`, `proxy_identity_changed`, `proxy_access_revoked`) |
 | `auth.api_key_refused` | `api_key` | a session-only route refused an API key (see API keys) | `route` |
 | `apikey.create` | `api_key` | `POST /api/keys` | `owner_user_id`, `name`, `scope`, `expires_at` |
 | `apikey.revoke` | `api_key` | `DELETE /api/keys/{id}` | `owner_user_id` |

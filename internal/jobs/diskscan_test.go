@@ -359,6 +359,35 @@ func TestVolume_ChangedBlocksOutsideTheTouchedExtentsReuseThePreviousResult(t *t
 	}
 }
 
+// On Azure, Changed takes a read SAS on the base snapshot as well as the one
+// being scanned; both are revoked whether or not the diff lets the result be
+// reused.
+func TestReuseByDiff_ReleasesBaseGrant(t *testing.T) {
+	prev := engine.Snapshot{ID: "snap-0", Provider: "aws", Region: "eu-west-1", VolumeID: "vol-1", CreatedAt: fakeNow.Add(-72 * time.Hour)}
+	for _, tc := range []struct {
+		name    string
+		changed []engine.Extent
+		err     error
+	}{
+		{"reused", []engine.Extent{{Offset: 1 << 30, Length: 4096}}, nil},
+		{"read again", []engine.Extent{{Offset: 1024, Length: 512}}, nil},
+		{"diff failed", nil, errors.New("boom")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newFakeDiskSvc(diskscan.DiskScanModeExistingSnapshots)
+			svc.latest["vm-1"] = diskscan.VolumeResult{VolumeRef: "vol-1", SnapshotID: "snap-0", InventoryKnown: true, PackageCount: 1}
+			svc.cache["aws|snap-0"] = diskscan.CacheEntry{Provider: "aws", SnapshotID: "snap-0",
+				Extents: []engine.Extent{{Offset: 0, Length: 4096}}, Result: diskscan.VolumeResult{InventoryKnown: true, PackageCount: 1}}
+			svc.packages = []diskscan.PackageSet{{AssetID: "vm-1", VolumeRef: "vol-1", SnapshotID: "snap-0", Ecosystem: "Debian:12", Packages: []pkginventory.InstalledPackage{{Name: "a"}}}}
+			cloud := &fakeCloud{snaps: []engine.Snapshot{snapOld, prev}, changed: tc.changed, changedErr: tc.err}
+
+			require.NoError(t, newVolumeWorker(svc, cloud, "client-ds", knownScan(1)).Work(context.Background(), volumeJob(1)))
+
+			require.ElementsMatch(t, []string{"snap-0", "snap-1"}, cloud.releasedIDs)
+		})
+	}
+}
+
 // ---- expired credentials ----
 
 func TestVolume_ExpiredCredentialsAreAGapNeverARetryLoop(t *testing.T) {
@@ -598,6 +627,46 @@ func TestVolume_CreateLimits(t *testing.T) {
 		require.Zero(t, cloud.created)
 		require.Equal(t, diskscan.GapOverCap, svc.recorded[len(svc.recorded)-1].Gap)
 	})
+}
+
+// The create path refuses an oversize volume before snapshotting it; a listed
+// snapshot must be refused the same way, before a cached result is replayed or
+// Open lists its blocks.
+func TestVolume_ListedSnapshotOverCapNeverOpens(t *testing.T) {
+	big := snapOld
+	big.SizeBytes = 2048 << 30
+	for _, tc := range []struct {
+		name    string
+		snap    engine.Snapshot
+		sizeGiB int
+	}{
+		{"the snapshot reports its size", big, 0},
+		{"only the volume's size is known", snapOld, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newFakeDiskSvc(diskscan.DiskScanModeExistingSnapshots)
+			svc.cache["aws|snap-1"] = diskscan.CacheEntry{Provider: "aws", SnapshotID: "snap-1",
+				Result: diskscan.VolumeResult{InventoryKnown: true, PackageCount: 1}}
+			svc.packages = []diskscan.PackageSet{{AssetID: "vm-1", VolumeRef: "vol-1", SnapshotID: "snap-1", Packages: []pkginventory.InstalledPackage{{Name: "a"}}}}
+			cloud := &fakeCloud{snaps: []engine.Snapshot{tc.snap}}
+			scans := 0
+			w := newVolumeWorker(svc, cloud, "client-ds", func(context.Context, engine.BlockSource, engine.Limits) (engine.DiskResult, error) {
+				scans++
+				return engine.DiskResult{}, nil
+			})
+			job := volumeJob(1)
+			job.Args.SizeGiB = tc.sizeGiB
+
+			require.NoError(t, w.Work(context.Background(), job))
+
+			require.Zero(t, cloud.opens, "an oversize snapshot is never opened")
+			require.Zero(t, cloud.grants)
+			require.Zero(t, scans)
+			require.Len(t, svc.recorded, 1)
+			require.Equal(t, diskscan.GapOverCap, svc.recorded[0].Gap)
+			require.False(t, svc.recorded[0].InventoryKnown, "not the cached known result")
+		})
+	}
 }
 
 func TestVolume_PendingSnapshotIsAGapAndStillDeleted(t *testing.T) {

@@ -273,6 +273,94 @@ func TestReadManifests_RetentionCapsAreAGap(t *testing.T) {
 	})
 }
 
+// The stream cap admits millions of 512-byte headers, each of which can settle
+// a path, and a zero-byte gemspec yields a package. Past the entry cap the walk
+// stops and says so; past the package cap the rest are a language gap. Neither
+// is ever a clean, smaller inventory.
+func TestReadManifests_EntryCapMarksIncomplete(t *testing.T) {
+	t.Run("entries", func(t *testing.T) {
+		base := countingLayer{Layer: layerOf(t, 0,
+			reg("etc/os-release", 0o644, "ID=debian\n"),
+			reg("var/lib/dpkg/status", 0o644, "Package: a\nVersion: 1\n\n"),
+		)}
+		entries := make([]entry, 0, 10)
+		for i := range 10 {
+			entries = append(entries, entry{hdr: tar.Header{Name: fmt.Sprintf("usr/bin/l%d", i), Linkname: "x", Typeflag: tar.TypeSymlink}})
+		}
+		w := &manifestWalk{files: map[string][]byte{}, resolved: map[string]struct{}{}, opaque: map[string]struct{}{},
+			read: map[string]struct{}{}, maxFile: defaultMaxManifestBytes, maxEntries: 5, maxPackages: maxWalkPackages}
+		layers, err := imageOf(t, &base, layerOf(t, 0, entries...)).Layers()
+		require.NoError(t, err)
+
+		w.walk(layers, defaultMaxStreamBytes)
+
+		require.Contains(t, w.incomplete, "more layer entries than the walk reads (5)")
+		require.Contains(t, w.incomplete, "layer 1 of 2")
+		require.LessOrEqual(t, len(w.resolved), 5, "nothing past the cap is settled")
+		require.Zero(t, base.reads, "no older layer is read past the cap")
+	})
+	t.Run("packages", func(t *testing.T) {
+		entries := make([]entry, 0, 4)
+		for i := range 4 {
+			entries = append(entries, reg(fmt.Sprintf("app/node_modules/p%d/package.json", i), 0o644, fmt.Sprintf(`{"name":"p%d","version":"1.0.0"}`, i)))
+		}
+		w := &manifestWalk{files: map[string][]byte{}, resolved: map[string]struct{}{}, opaque: map[string]struct{}{},
+			read: map[string]struct{}{}, maxFile: defaultMaxManifestBytes, maxEntries: maxWalkEntries, maxPackages: 2}
+		layers, err := imageOf(t, layerOf(t, 0, entries...)).Layers()
+		require.NoError(t, err)
+
+		w.walk(layers, defaultMaxStreamBytes)
+
+		require.Len(t, w.packages, 2)
+		require.Contains(t, w.languageGap, "more than 2 language packages")
+	})
+}
+
+// zstdLayer builds a layer whose blob is the tar of entries in one zstd frame
+// declaring a 2^windowLog-byte window, written by hand because the encoder sizes
+// the window of a small input to the input.
+func zstdLayer(t *testing.T, windowLog int, entries ...entry) v1.Layer {
+	t.Helper()
+	var plain bytes.Buffer
+	tw := tar.NewWriter(&plain)
+	for _, e := range entries {
+		hdr := e.hdr
+		require.NoError(t, tw.WriteHeader(&hdr))
+		_, err := tw.Write(e.body)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	require.Less(t, plain.Len(), 128<<10, "one raw block")
+	// Magic, a descriptor with no content size, the window, then one raw block
+	// marked last: 1 | type 0 << 1 | size << 3, little-endian in three bytes.
+	header := uint32(1 | plain.Len()<<3)
+	blob := append([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, byte(windowLog-10) << 3},
+		byte(header), byte(header>>8), byte(header>>16))
+	blob = append(blob, plain.Bytes()...)
+	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(blob)), nil
+	})
+	require.NoError(t, err)
+	return layer
+}
+
+// go-containerregistry decodes zstd layers with the library's default 512 MiB
+// window, which a layer's frame header alone can make the decoder allocate. A
+// layer declaring a window over the cap (128 MiB here) is refused as unreadable;
+// one inside it reads as before.
+func TestReadLayer_ZstdLargeWindowRejected(t *testing.T) {
+	status := reg("var/lib/dpkg/status", 0o644, "Package: a\nVersion: 1\n\n")
+
+	files, _, incomplete := walkOf(t, RegistryImageSource{}, imageOf(t, zstdLayer(t, 27, status)))
+	require.Contains(t, incomplete, "layer 1 of 1")
+	require.Contains(t, incomplete, "window")
+	require.Empty(t, files)
+
+	files, _, incomplete = walkOf(t, RegistryImageSource{}, imageOf(t, zstdLayer(t, 20, status)))
+	require.Empty(t, incomplete)
+	require.Contains(t, files, "var/lib/dpkg/status")
+}
+
 // A multi-arch index resolves to amd64 when it has one and to arm64 otherwise:
 // an arm64-only image used to fail the pull outright.
 func TestSelectPlatform(t *testing.T) {

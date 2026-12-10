@@ -28,6 +28,7 @@ const testIDTokenAudience = "oauth2-proxy-client"
 type fakeIdP struct {
 	srv           *httptest.Server
 	issuer        string // what discovery and tokens claim; srv.URL unless overridden
+	jwksURI       string // what discovery names; srv.URL + "/keys" unless overridden
 	jwksHits      atomic.Int32
 	discoveryHits atomic.Int32
 	down          atomic.Bool // discovery answers 503
@@ -46,7 +47,11 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": idp.issuer, "jwks_uri": idp.srv.URL + "/keys"})
+		uri := idp.jwksURI
+		if uri == "" {
+			uri = idp.srv.URL + "/keys"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": idp.issuer, "jwks_uri": uri})
 	})
 	mux.HandleFunc("/keys", func(w http.ResponseWriter, _ *http.Request) {
 		idp.jwksHits.Add(1)
@@ -269,6 +274,35 @@ func TestValidateOIDCIssuer(t *testing.T) {
 	}
 	_, _, err := newIDTokenVerifier("http://idp.example", testIDTokenAudience, false).Verify(context.Background(), "x.y.z")
 	require.ErrorContains(t, err, "https")
+}
+
+// The issuer's scheme rule covers the jwks_uri discovery names: keys fetched
+// over plain http from anywhere but loopback could be swapped on the path.
+func TestIDTokenVerifier_RefusesHTTPJWKSURI(t *testing.T) {
+	idp := newFakeIdP(t)
+	idp.jwksURI = "http://idp.example/keys"
+	_, _, err := idp.verifier().Verify(context.Background(), idp.sign(t, nil))
+	require.ErrorContains(t, err, "must use https")
+	require.Zero(t, idp.jwksHits.Load())
+}
+
+// An https discovery or key URL that redirects to plain http is refused at
+// the redirect, before anything is fetched over it.
+func TestIDTokenVerifier_RefusesDowngradeRedirect(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewTLSServer(mux)
+	t.Cleanup(srv.Close)
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srv.URL, "jwks_uri": srv.URL + "/keys"})
+	})
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://idp.example/keys", http.StatusFound)
+	})
+	v := newIDTokenVerifier(srv.URL, testIDTokenAudience, false)
+	v.client = v.keyFetchClient(srv.Client())
+	_, _, err := v.Verify(context.Background(), "x.y.z")
+	require.ErrorContains(t, err, "redirect: ValidateOIDCIssuer")
+	require.ErrorContains(t, err, "must use https")
 }
 
 func idTokenHandler(t *testing.T, idp *fakeIdP) (*Handler, *fakeRepo) {
@@ -500,6 +534,68 @@ func TestOAuth2Proxy_IDTokenSessionStoreErrorKeepsSession(t *testing.T) {
 	repo.oidcLookupErr = nil
 	_, err := h.svc.Authenticate(context.Background(), aliceCookie.Value)
 	require.NoError(t, err, "the session was not ended")
+}
+
+// The domain, hd and group gates judge every verified token, not only the
+// one that starts a session: a user the IdP or the operator no longer admits
+// loses the session on the next request instead of keeping it for days.
+func TestOAuth2ProxyIDToken_ExistingSessionRefusedWhenGroupRemoved(t *testing.T) {
+	cases := []struct {
+		name   string
+		google bool
+		later  func(h *Handler) // what changes after the session started
+		edit   func(jwt.MapClaims)
+		want   int
+	}{
+		{"removed from the required group", false, nil,
+			func(c jwt.MapClaims) { c["groups"] = []string{"graph-admins"} }, http.StatusForbidden},
+		{"domain no longer allowed", false,
+			func(h *Handler) { h.oauth2ProxyDomains = []string{"example.com"} }, nil, http.StatusUnauthorized},
+		{"Google account left the Workspace", true, nil,
+			func(c jwt.MapClaims) { c["hd"] = "other.example" }, http.StatusUnauthorized},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			idp := newFakeIdP(t)
+			if tc.google {
+				idp.issuer = googleIssuer
+			}
+			h, _ := idTokenHandler(t, idp)
+			h.WithRolePolicy(RolePolicy{RequiredGroups: []string{"graph-users"}})
+			if tc.google {
+				v := h.oauth2ProxyIDToken
+				v.mu.Lock()
+				v.keys = map[string]jwkKey{"rsa1": {pub: &idp.keys["rsa1"].PublicKey}}
+				v.fetched = time.Now()
+				v.mu.Unlock()
+			}
+			admitted := func(c jwt.MapClaims) { c["groups"] = []string{"graph-users"}; c["hd"] = "corp.example" }
+			rec, _ := callAuth(h, withIDToken(idp.sign(t, admitted)))
+			require.Equal(t, http.StatusOK, rec.Code)
+			cookie := sessionCookieFrom(t, rec)
+
+			if tc.later != nil {
+				tc.later(h)
+			}
+			r := withIDToken(idp.sign(t, func(c jwt.MapClaims) {
+				admitted(c)
+				if tc.edit != nil {
+					tc.edit(c)
+				}
+			}))
+			r.AddCookie(cookie)
+			rec, seen := callAuth(h, r)
+			require.Equal(t, tc.want, rec.Code)
+			require.Zero(t, seen)
+			_, err := h.svc.Authenticate(context.Background(), cookie.Value)
+			require.ErrorIs(t, err, ErrUnauthenticated, "the session was ended")
+			var cleared bool
+			for _, c := range rec.Result().Cookies() {
+				cleared = cleared || (c.Name == SessionCookie && c.Value == "" && c.MaxAge < 0)
+			}
+			require.True(t, cleared, "the session cookie was cleared")
+		})
+	}
 }
 
 // Binding an existing account by email logs a SECURITY line naming it; a

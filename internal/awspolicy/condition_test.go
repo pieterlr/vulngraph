@@ -41,11 +41,40 @@ func TestRestrictsCaller(t *testing.T) {
 		{"ForAnyValue org paths", `{"ForAnyValue:StringLike":{"aws:PrincipalOrgPaths":["o-1/r-1/*"]}}`, true},
 		{"narrow source IP", `{"IpAddress":{"aws:SourceIp":"203.0.113.0/24"}}`, true},
 		{"mount target true", `{"Bool":{"elasticfilesystem:AccessedViaMountTarget":true}}`, true},
+		{"mount target false under StringEquals", `{"StringEquals":{"elasticfilesystem:AccessedViaMountTarget":"false"}}`, false},
+		{"mount target any under StringLike", `{"StringLike":{"elasticfilesystem:AccessedViaMountTarget":"*"}}`, false},
+		{"mount target true under StringEquals", `{"StringEquals":{"elasticfilesystem:AccessedViaMountTarget":"true"}}`, true},
 		{"unparseable", `"x"`, true},
+		{"object value reads as restricting", `{"StringEquals":{"aws:SourceAccount":{"a":"1"}}}`, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, RestrictsCaller(json.RawMessage(tt.cond)))
+		})
+	}
+}
+
+func TestCallerRestriction(t *testing.T) {
+	tests := []struct {
+		name              string
+		cond              string
+		wantRestricts, ok bool
+	}{
+		{"absent", ``, false, true},
+		{"TLS", `{"Bool":{"aws:SecureTransport":"true"}}`, false, true},
+		{"org", `{"StringEquals":{"aws:PrincipalOrgID":"o-1"}}`, true, true},
+		{"not an object", `"x"`, false, false},
+		{"operator value not an object", `{"StringEquals":"x"}`, false, false},
+		{"object value", `{"StringEquals":{"aws:SourceAccount":{"a":"1"}}}`, false, false},
+		{"null value", `{"StringEquals":{"aws:SourceAccount":null}}`, false, false},
+		{"nested list value", `{"StringEquals":{"aws:SourceAccount":[["1"]]}}`, false, false},
+		{"malformed value under an unrelated key", `{"Bool":{"aws:SecureTransport":{}},"StringEquals":{"aws:PrincipalOrgID":"o-1"}}`, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restricts, ok := CallerRestriction(json.RawMessage(tt.cond))
+			require.Equal(t, tt.ok, ok)
+			require.Equal(t, tt.wantRestricts, restricts)
 		})
 	}
 }

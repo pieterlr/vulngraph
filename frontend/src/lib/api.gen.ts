@@ -752,7 +752,7 @@ export interface paths {
         put?: never;
         /**
          * Add a note to an asset or a finding (admin only)
-         * @description The author is taken from the session. On an API key (which an agent may hold) the note is stored as proposed with author_kind agent and expires_at may be at most 30 days away (400); a person's note is stored confirmed and may last up to 365 days. A subject holds at most 20 unexpired notes (409 beyond that).
+         * @description The author is taken from the session. On an API key (which an agent may hold) the note is stored as proposed with author_kind agent and expires_at may be at most 30 days away (400); a person's note is stored confirmed and may last up to 365 days. A subject holds at most 20 unexpired notes, and agents at most 5000 across every subject (409 beyond either).
          */
         post: operations["addNote"];
         delete?: never;
@@ -1633,7 +1633,7 @@ export interface paths {
         /** List alert channels (never includes secrets) */
         get: operations["listAlertChannels"];
         put?: never;
-        /** Create an alert channel (admin only) */
+        /** Create an alert channel (admin, session only) */
         post: operations["createAlertChannel"];
         delete?: never;
         options?: never;
@@ -1650,12 +1650,12 @@ export interface paths {
         };
         get?: never;
         /**
-         * Update an alert channel (admin only)
-         * @description Omitting `bot_token` / `webhook_url` (empty string) keeps the stored secret.
+         * Update an alert channel (admin, session only)
+         * @description Omitting `bot_token` / `webhook_url` (empty string) keeps the stored secret. A secret field of the other channel type (`webhook_url` on a Slack channel, `bot_token` on a webhook channel) is refused with 400.
          */
         put: operations["updateAlertChannel"];
         post?: never;
-        /** Delete an alert channel (admin only) */
+        /** Delete an alert channel (admin, session only) */
         delete: operations["deleteAlertChannel"];
         options?: never;
         head?: never;
@@ -1673,7 +1673,7 @@ export interface paths {
         put?: never;
         /**
          * Send a test notification through a channel (admin only)
-         * @description Delivery failures (bad token, unknown Slack channel) come back as a 400 carrying the provider's error message.
+         * @description Delivery failures (bad token, unknown Slack channel) come back as a 400 carrying the provider's error message. Any other failure, such as a stored secret that cannot be opened, is a generic 500.
          */
         post: operations["testAlertChannel"];
         delete?: never;

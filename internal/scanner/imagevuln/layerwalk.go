@@ -2,6 +2,9 @@ package imagevuln
 
 import (
 	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +12,7 @@ import (
 	"strings"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/vulngraph/vulngraph/internal/scanner/pkginventory"
 )
@@ -21,6 +25,16 @@ import (
 const (
 	maxRetainedBytes = pkginventory.MaxRPMDBBytes + 64<<20
 	maxRetainedFiles = 2048
+)
+
+// Walk caps on what the stream cap does not bound. A tar header costs 512
+// bytes, so the stream cap alone admits millions of entries, each of which can
+// settle a path, and a zero-byte gemspec or package.json yields a package.
+// Real images carry a few hundred thousand entries and tens of thousands of
+// language packages at most.
+const (
+	maxWalkEntries  = 1 << 20
+	maxWalkPackages = 1 << 17
 )
 
 // maxGoProbeBytes caps how much of one image is spent probing executables for Go
@@ -39,8 +53,9 @@ const maxGoProbeBytes = 512 << 20
 // re-serializes the ENTIRE merged filesystem through a tar writer — every byte
 // of every file is read, copied and written so that a handful can be kept.
 // Reading layers ourselves skips uninteresting entries without copying their
-// bodies. The walk is bounded only by MaxStreamBytes — language manifests can
-// appear at unbounded depth and count, so there is no early-stop heuristic.
+// bodies. The walk is bounded by MaxStreamBytes and the entry and package caps —
+// language manifests can appear at unbounded depth, so there is no early-stop
+// heuristic, and a cap that trips is reported, never read as a smaller image.
 //
 // Newest-first with first-hit-wins is the same precedence Extract applies, plus
 // explicit whiteout handling: a `.wh.<name>` tombstone or an opaque-directory
@@ -71,17 +86,25 @@ func (s RegistryImageSource) readManifests(img v1.Image) (*manifestWalk, error) 
 	}
 
 	w := &manifestWalk{
-		files:    map[string][]byte{},
-		resolved: map[string]struct{}{},
-		opaque:   map[string]struct{}{},
-		read:     map[string]struct{}{},
-		maxFile:  s.MaxManifestBytes,
-		goBudget: maxGoProbeBytes,
+		files:       map[string][]byte{},
+		resolved:    map[string]struct{}{},
+		opaque:      map[string]struct{}{},
+		read:        map[string]struct{}{},
+		maxFile:     s.MaxManifestBytes,
+		goBudget:    maxGoProbeBytes,
+		maxEntries:  maxWalkEntries,
+		maxPackages: maxWalkPackages,
 	}
 	if w.maxFile <= 0 {
 		w.maxFile = defaultMaxManifestBytes
 	}
+	w.walk(layers, maxStream)
+	return w, nil
+}
 
+// walk reads layers newest-first until the stream budget, the entry cap or a
+// broken layer stops it.
+func (w *manifestWalk) walk(layers []v1.Layer, maxStream int64) {
 	var read int64
 	for i := len(layers) - 1; i >= 0; i-- {
 		unread := fmt.Sprintf("layer %d of %d and the %d older layer(s) were not read", len(layers)-i, len(layers), i)
@@ -96,7 +119,6 @@ func (s RegistryImageSource) readManifests(img v1.Image) (*manifestWalk, error) 
 			break
 		}
 	}
-	return w, nil
 }
 
 // manifestWalk carries the newest-first walk's state across layers.
@@ -114,6 +136,10 @@ type manifestWalk struct {
 	read     map[string]struct{}
 	maxFile  int64
 	goBudget int64
+
+	entries     int // tar entries read so far, across layers
+	maxEntries  int
+	maxPackages int
 
 	retainedBytes int64
 	// incomplete is why the walk did not read every package file of every
@@ -163,10 +189,13 @@ func (w *manifestWalk) skipOversized(clean string, size int64, language bool) {
 // errStreamBudget is the stream cap tripping mid-layer.
 var errStreamBudget = errors.New("layer stream exceeded the byte budget")
 
+// errEntryBudget is the entry cap tripping mid-layer.
+var errEntryBudget = errors.New("image carries more layer entries than the walk reads")
+
 // readLayer scans one layer's tar for wanted paths, returning how many bytes of
 // the layer were consumed. Any error means the layer was not read in full.
 func (w *manifestWalk) readLayer(layer v1.Layer, budget int64) (int64, error) {
-	rc, err := layer.Uncompressed()
+	rc, err := openLayer(layer)
 	if err != nil {
 		return 0, fmt.Errorf("open layer: %w", err)
 	}
@@ -194,6 +223,9 @@ func (w *manifestWalk) readLayer(layer v1.Layer, budget int64) (int64, error) {
 				return counted.n, nil
 			}
 			return counted.n, fmt.Errorf("corrupt layer: %w", err)
+		}
+		if w.entries++; w.entries > w.maxEntries {
+			return counted.n, fmt.Errorf("%w (%d)", errEntryBudget, w.maxEntries)
 		}
 		if err := w.readEntry(hdr, tr); err != nil {
 			if counted.exceeded {
@@ -360,9 +392,19 @@ func (w *manifestWalk) parseLanguage(kind pkginventory.ManifestKind, clean strin
 	if err != nil {
 		w.markLanguageGap(err.Error())
 	}
-	w.packages = append(w.packages, packages...)
+	w.addPackages(packages)
 	w.read[clean] = struct{}{}
 	return nil
+}
+
+// addPackages keeps language packages up to the walk's package cap. Past it
+// the rest are a language gap, not a smaller inventory.
+func (w *manifestWalk) addPackages(packages []pkginventory.InstalledPackage) {
+	if room := w.maxPackages - len(w.packages); len(packages) > room {
+		w.markLanguageGap(fmt.Sprintf("image carries more than %d language packages; the rest were not inventoried", w.maxPackages))
+		packages = packages[:max(room, 0)]
+	}
+	w.packages = append(w.packages, packages...)
 }
 
 // parseGoBinary buffers a candidate executable only once its first four bytes say
@@ -393,7 +435,7 @@ func (w *manifestWalk) parseGoBinary(clean string, size int64, r io.Reader) erro
 	if err != nil {
 		w.markLanguageGap(err.Error())
 	}
-	w.packages = append(w.packages, packages...)
+	w.addPackages(packages)
 	return nil
 }
 
@@ -432,6 +474,58 @@ func (w *manifestWalk) keep(clean string, data []byte) {
 	w.files[clean] = data
 	w.read[clean] = struct{}{}
 }
+
+// maxZstdWindow caps the window a zstd layer may declare. go-containerregistry's
+// Uncompressed decodes zstd with the library default, which lets a layer's frame
+// header make the decoder allocate up to 512 MiB before a byte is read; layers
+// built at ordinary levels use windows of a few MiB.
+const maxZstdWindow = 64 << 20
+
+var (
+	gzipMagic = []byte{0x1f, 0x8b}
+	zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
+)
+
+// openLayer returns the layer's tar stream. Like go-containerregistry's
+// Uncompressed it decides the compression from the blob's first bytes, not its
+// media type, which registries do not enforce; unlike it, zstd is decoded with a
+// capped window and one goroutine.
+func openLayer(layer v1.Layer) (io.ReadCloser, error) {
+	rc, err := layer.Compressed()
+	if err != nil {
+		return nil, err
+	}
+	br := bufio.NewReader(rc)
+	head, err := br.Peek(len(zstdMagic))
+	if err != nil && !errors.Is(err, io.EOF) {
+		_ = rc.Close()
+		return nil, err
+	}
+	switch {
+	case bytes.HasPrefix(head, gzipMagic):
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+		return readCloser{Reader: gz, close: func() error { _ = gz.Close(); return rc.Close() }}, nil
+	case bytes.HasPrefix(head, zstdMagic):
+		dec, err := zstd.NewReader(br, zstd.WithDecoderMaxWindow(maxZstdWindow), zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+		return readCloser{Reader: dec, close: func() error { dec.Close(); return rc.Close() }}, nil
+	}
+	return readCloser{Reader: br, close: rc.Close}, nil
+}
+
+type readCloser struct {
+	io.Reader
+	close func() error
+}
+
+func (r readCloser) Close() error { return r.close() }
 
 // normalizeTarPath makes an archive path comparable to the fs.FS-relative paths the
 // parsers use: image tars vary between "var/lib/dpkg/status", "./var/lib/…" and

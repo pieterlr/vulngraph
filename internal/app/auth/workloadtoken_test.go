@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -198,6 +199,35 @@ func TestWorkloadVerifier_Verify(t *testing.T) {
 	}
 }
 
+func TestWorkloadVerifier_RefusesNonIDTokenTyp(t *testing.T) {
+	ti := newTestIssuer(t)
+	cases := []struct {
+		typ  any // nil: no typ header
+		want bool
+	}{
+		{nil, true}, {"JWT", true}, {"jwt", true}, {"JOSE", true},
+		{"at+jwt", false}, {"logout+jwt", false}, {"application/at+jwt", false}, {"", false}, {42, false},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.typ), func(t *testing.T) {
+			tok := jwt.NewWithClaims(jwt.SigningMethodRS256, ti.claims(nil))
+			tok.Header["kid"] = "rsa1"
+			delete(tok.Header, "typ")
+			if tc.typ != nil {
+				tok.Header["typ"] = tc.typ
+			}
+			raw, err := tok.SignedString(ti.rsaKey)
+			require.NoError(t, err)
+			_, err = ti.verifier().Verify(context.Background(), ti.srv.URL, "vulngraph", raw)
+			if tc.want {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "not an identity token")
+		})
+	}
+}
+
 func TestWorkloadVerifier_IssuerDocuments(t *testing.T) {
 	t.Run("discovery issuer differs from the configured one", func(t *testing.T) {
 		ti := newTestIssuer(t)
@@ -212,6 +242,17 @@ func TestWorkloadVerifier_IssuerDocuments(t *testing.T) {
 		_, err := ti.verifier().Verify(context.Background(), ti.srv.URL, "vulngraph",
 			signToken(t, jwt.SigningMethodRS256, ti.rsaKey, "rsa1", ti.claims(nil)))
 		require.ErrorContains(t, err, "not https")
+	})
+	t.Run("jwks_uri redirecting to plain http", func(t *testing.T) {
+		ti := newTestIssuer(t)
+		redirector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://127.0.0.1:1/jwks", http.StatusFound)
+		}))
+		t.Cleanup(redirector.Close)
+		ti.jwksURI = redirector.URL + "/jwks"
+		_, err := ti.verifier().Verify(context.Background(), ti.srv.URL, "vulngraph",
+			signToken(t, jwt.SigningMethodRS256, ti.rsaKey, "rsa1", ti.claims(nil)))
+		require.ErrorContains(t, err, "redirect: http://127.0.0.1:1/jwks is not https")
 	})
 	t.Run("oversized key set", func(t *testing.T) {
 		ti := newTestIssuer(t)

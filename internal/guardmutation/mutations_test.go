@@ -105,6 +105,12 @@ var mutations = []Mutation{
 		Why: "unread resource policies must not publish a clean public-access or posture verdict",
 	},
 	{
+		Guard: "TestPublicResourceAccess", Pkg: "./internal/collect/aws",
+		File: "internal/collect/aws/resourcepolicy.go",
+		Old:  "access = publicAccessUnknown", New: "access = asset.PublicAccessNone",
+		Why: "an open-ended grant behind an undecodable condition is unread, not closed",
+	},
+	{
 		Guard: "TestResponseContractGHASPageCapAndNullMustReportIncomplete", Pkg: "./internal/collect/github",
 		File: "internal/collect/github/ghas.go",
 		Old:  "return all, closed, st.rateLimited > 0 || st.failed > 0", New: "return all, closed, false",
@@ -4082,8 +4088,8 @@ var mutations = []Mutation{
 	{
 		Guard: "TestOAuth2Proxy_IDTokenMode", Pkg: "./internal/app/auth",
 		File: "internal/app/auth/proxyauth.go",
-		Old:  "	if h.oauth2ProxyIDToken.configured() {\n\t\tsession, hasSession := h.cookieSession(r)",
-		New:  "	if false {\n\t\tsession, hasSession := h.cookieSession(r)",
+		Old:  "	if h.oauth2ProxyIDToken.configured() {\n\t\tsession, hasSession = h.cookieSession(r)",
+		New:  "	if false {\n\t\tsession, hasSession = h.cookieSession(r)",
 		Why:  "with ID-token verification configured, X-Auth-Request-Email plus a leaked shared secret signs in as anyone",
 	},
 	{
@@ -4116,6 +4122,20 @@ var mutations = []Mutation{
 		Why:  "signing keys are fetched over plain http, so anyone on the path can swap them",
 	},
 	{
+		Guard: "TestIDTokenVerifier_RefusesHTTPJWKSURI", Pkg: "./internal/app/auth",
+		File: "internal/app/auth/idtoken.go",
+		Old:  "\tif err := v.urlAllowed(url); err != nil {\n",
+		New:  "\tif err := error(nil); err != nil {\n",
+		Why:  "a discovery document naming a plain-http jwks_uri has the signing keys fetched where anyone on the path can swap them",
+	},
+	{
+		Guard: "TestIDTokenVerifier_RefusesDowngradeRedirect", Pkg: "./internal/app/auth",
+		File: "internal/app/auth/idtoken.go",
+		Old:  "\t\tif err := v.urlAllowed(req.URL.String()); err != nil {\n",
+		New:  "\t\tif err := error(nil); err != nil {\n",
+		Why:  "an https key URL that redirects to plain http hands the signing keys to anyone on the path",
+	},
+	{
 		Guard: "TestIDTokenVerifier_RefetchIsRateLimited", Pkg: "./internal/app/auth",
 		File: "internal/app/auth/keycache.go",
 		Old:  "	c.attempted = time.Now()\n",
@@ -4132,9 +4152,53 @@ var mutations = []Mutation{
 	{
 		Guard: "TestOAuth2Proxy_IDTokenAndSession", Pkg: "./internal/app/auth",
 		File: "internal/app/auth/proxyauth.go",
-		Old:  "		case hasSession:\n",
-		New:  "		case false:\n",
+		Old:  "	if hasSession {\n\t\tsame, err :=",
+		New:  "	if false {\n\t\tsame, err :=",
 		Why:  "a second person's proxy sign-in in the same browser leaves the first person's session alive",
+	},
+	{
+		Guard: "TestOAuth2ProxyIDToken_ExistingSessionRefusedWhenGroupRemoved", Pkg: "./internal/app/auth",
+		File: "internal/app/auth/proxyauth.go",
+		Old:  "\t\t\treturn refuse(\"ID token did not verify\", err)\n\t\t}\n",
+		New: "\t\t\treturn refuse(\"ID token did not verify\", err)\n\t\t}\n" +
+			"\t\tif same, _ := h.svc.IdentityBelongsTo(ctx, id, session.user.ID); hasSession && same {\n\t\t\treturn false\n\t\t}\n",
+		Why: "a user removed from the required group or an allowed domain keeps a days-long session although " +
+			"every request carries a fresh token showing they no longer qualify",
+	},
+	{
+		Guard: "TestOAuth2ProxyIDToken_ExistingSessionRefusedWhenGroupRemoved", Pkg: "./internal/app/auth",
+		File: "internal/app/auth/proxyauth.go",
+		Old:  "session cookieSessionInfo, hasSession bool) {\n\tif !hasSession {\n",
+		New:  "session cookieSessionInfo, hasSession bool) {\n\tif true {\n",
+		Why:  "a refused request leaves the session alive, so it serves again the moment the gate's input wavers",
+	},
+	{
+		Guard: "TestOAuth2ProxySignIn_DisabledUser_403", Pkg: "./internal/app/auth",
+		File: "internal/app/auth/proxyauth.go",
+		Old:  "LoginReasonDisabled)\n\t\terrs.WriteHTTPError(w, errs.Forbidden(\"account disabled\"))\n\t\treturn true\n\tcase err != nil:\n",
+		New:  "LoginReasonDisabled)\n\t\treturn false\n\tcase err != nil:\n",
+		Why:  "a disabled oauth2-proxy user gets 401, so the browser loops back through the proxy sign-in instead of being told the account is disabled",
+	},
+	{
+		Guard: "TestValidateApprovalToken_RefusedAtExp", Pkg: "./internal/app/govern",
+		File: "internal/app/govern/approval_token.go",
+		Old:  "return now.Unix() >= exp }",
+		New:  "return now.Unix() > exp }",
+		Why:  "an approval link still validates during its expiry second, when its spent nonce may already be purged and spendable again",
+	},
+	{
+		Guard: "TestLinkNoncePurge_KeepsTheRowWhileTheLinkValidates", Pkg: "./internal/app/govern",
+		File: "internal/app/govern/approval_token.go",
+		Old:  "return now.Add(-linkNoncePurgeMargin) }",
+		New:  "return now }",
+		Why:  "a spent nonce's row is purged the instant its link expires, so skew or a racing validation can spend the link twice",
+	},
+	{
+		Guard: "TestHTTPMiddleware_ApprovalLinksNotTraced", Pkg: "./internal/obs",
+		File: "internal/obs/trace.go",
+		Old:  "return !HasTokenInPath(r.URL.Path) }",
+		New:  "return true }",
+		Why:  "an emailed approve or deny link's unspent token is recorded in every request span's url.path",
 	},
 	{
 		Guard: "TestOAuth2Proxy_GroupsHeaderNeedsExplicitTrust", Pkg: "./internal/app/auth",
@@ -4451,8 +4515,8 @@ var mutations = []Mutation{
 	{
 		Guard: "TestOAuth2Proxy_IDTokenSessionComparesBinding", Pkg: "./internal/app/auth",
 		File: "internal/app/auth/proxyauth.go",
-		Old:  "			same, err := h.svc.IdentityBelongsTo(ctx, id, session.user.ID)\n",
-		New:  "			same, err := session.user.Email == id.Email, error(nil)\n",
+		Old:  "		same, err := h.svc.IdentityBelongsTo(ctx, id, session.user.ID)\n",
+		New:  "		same, err := session.user.Email == id.Email, error(nil)\n",
 		Why:  "a token with the session user's email but another subject keeps that user's session",
 	},
 	{
@@ -4465,8 +4529,8 @@ var mutations = []Mutation{
 	{
 		Guard: "TestOAuth2Proxy_IDTokenSessionStoreErrorKeepsSession", Pkg: "./internal/app/auth",
 		File: "internal/app/auth/proxyauth.go",
-		Old:  "			if err != nil {\n\t\t\t\t// Unknown is not",
-		New:  "			if false {\n\t\t\t\t// Unknown is not",
+		Old:  "		if err != nil {\n\t\t\t// Unknown is not",
+		New:  "		if false {\n\t\t\t// Unknown is not",
 		Why:  "a store error reads as a different person and signs every user out on a database blip",
 	},
 	{
@@ -5292,10 +5356,18 @@ var mutations = []Mutation{
 	{
 		Guard: "TestVolume_AzureExistingSnapshots_GrantIsRevokedOnEveryPath", Pkg: "./internal/jobs",
 		File: "internal/jobs/diskscan_volume.go",
-		Old:  "\t\tif err := v.access.Cloud.Release(cctx, v.ins(), snap); err != nil {\n",
-		New:  "\t\tif err := func() error { _ = cctx; return nil }(); err != nil {\n",
+		Old:  "\tdefer v.release(ctx, snap)\n",
+		New:  "\tdefer func() { _ = snap }()\n",
 		Why: "a snapshot's read SAS is not revoked when a scan of an existing snapshot ends, so a URL to a " +
 			"customer's disk outlives the scan",
+	},
+	{
+		Guard: "TestReuseByDiff_ReleasesBaseGrant", Pkg: "./internal/jobs",
+		File: "internal/jobs/diskscan_volume.go",
+		Old:  "\tdefer v.release(ctx, others[baseIdx])\n",
+		New:  "\t_ = others[baseIdx]\n",
+		Why: "an incremental diff leaves the read SAS on the base snapshot live, so a URL to a customer's " +
+			"disk outlives the scan",
 	},
 	{
 		Guard: "TestVolume_ExpiredCredentialsAreAGapNeverARetryLoop", Pkg: "./internal/jobs",
@@ -5651,11 +5723,78 @@ var mutations = []Mutation{
 		Why:  "anyone who knows a registered identity's claims writes an audit row per bad token",
 	},
 	{
+		Guard: "TestWorkloadVerifier_RefusesNonIDTokenTyp", Pkg: "./internal/app/auth",
+		File: "internal/app/auth/workloadtoken.go",
+		Old:  "\tif err := checkWorkloadTyp(tok.Header); err != nil {\n",
+		New:  "\tif err := checkWorkloadTyp(map[string]any{\"alg\": tok.Method.Alg()}); err != nil {\n",
+		Why:  "an access or logout token the issuer signs with the same keys is exchanged as a workload identity",
+	},
+	{
 		Guard: "TestWorkloadVerifier_HonoursTheJWKsAlgorithm", Pkg: "./internal/app/auth",
 		File: "internal/app/auth/idtoken.go",
 		Old:  "\tif k.alg != \"\" && k.alg != method {\n",
 		New:  "\tif false {\n",
 		Why:  "a key whose JWK declares one algorithm verifies tokens signed with another",
+	},
+	{
+		Guard: "TestGetAsset_NonInventoryTypeIsNotFound", Pkg: "./internal/app/asset",
+		File: "internal/app/asset/service.go",
+		Old:  "\tif isNonInventoryType(a.Type) {\n\t\treturn Asset{}, fmt.Errorf(\"GetInventory: %w\", ErrNotFound)",
+		New:  "\tif false {\n\t\treturn Asset{}, fmt.Errorf(\"GetInventory: %w\", ErrNotFound)",
+		Why: "GET /api/assets/{id} and the chat and MCP asset tools return IaC declaration rows, which no list " +
+			"shows and which can hold values a later sync stopped storing",
+	},
+	{
+		Guard: "TestParseTFState_DropsNonJoinableTypeIDs", Pkg: "./internal/collect/iac",
+		File: "internal/collect/iac/tfstate.go",
+		Old:  "\t\t\tif _, ok := TFIdentifierTypes[r.Type]; ok {\n",
+		New:  "\t\t\tif true {\n",
+		Why:  "a random_string's or random_id's generated value is kept as the resource id and stored as target_id",
+	},
+	{
+		Guard: "TestVolume_ListedSnapshotOverCapNeverOpens", Pkg: "./internal/jobs",
+		File: "internal/jobs/diskscan_volume.go",
+		Old:  "\tif v.overCap(snap) {\n",
+		New:  "\tif false && v.overCap(snap) {\n",
+		Why: "a listed snapshot of an oversize volume is opened, and opening an EBS snapshot pages every block " +
+			"token into memory",
+	},
+	{
+		Guard: "TestReadManifests_EntryCapMarksIncomplete", Pkg: "./internal/scanner/imagevuln",
+		File: "internal/scanner/imagevuln/layerwalk.go",
+		Old:  "\t\tif w.entries++; w.entries > w.maxEntries {\n",
+		New:  "\t\tif w.entries++; false {\n",
+		Why:  "a layer of millions of zero-byte entries grows the walk's path set without bound inside the stream cap",
+	},
+	{
+		Guard: "TestReadLayer_ZstdLargeWindowRejected", Pkg: "./internal/scanner/imagevuln",
+		File: "internal/scanner/imagevuln/layerwalk.go",
+		Old:  "zstd.NewReader(br, zstd.WithDecoderMaxWindow(maxZstdWindow), zstd.WithDecoderConcurrency(1))",
+		New:  "zstd.NewReader(br, zstd.WithDecoderConcurrency(1))",
+		Why:  "a zstd layer's frame header can make the scanner allocate the library's 512 MiB default window",
+	},
+	{
+		Guard: "TestParseHCL_NestedForNotEvaluated", Pkg: "./internal/scanner/iac",
+		File: "internal/scanner/iac/terraform.go",
+		Old:  "\t\tif hasFor(attr.Expr) {\n",
+		New:  "\t\tif false && hasFor(attr.Expr) {\n",
+		Why: "a few hundred bytes of nested for expressions in a repository's .tf keep the scan evaluating for hours, " +
+			"with no context to cancel it",
+	},
+	{
+		Guard: "TestLimitedFS_SymlinkToRootResolvesRoot", Pkg: "./internal/scanner/diskscan",
+		File: "internal/scanner/diskscan/limitedfs.go",
+		Old:  "\t\t\tfinal = stack[len(stack)-1]\n\t\t\tcomps = append(strings.Split(target",
+		New:  "\t\t\tcomps = append(strings.Split(target",
+		Why:  "a symlink to / resolves to the directory holding the link, so a disk path reads the wrong directory",
+	},
+	{
+		Guard: "TestChartWorkloadsMountNoAPITokenUnlessTheyCallTheAPI", Pkg: "./cmd/graph",
+		File: "deploy/helm-chart/graph/templates/clickhouse.yaml",
+		Old:  "      automountServiceAccountToken: false\n",
+		New:  "",
+		Why: "the bundled ClickHouse pod mounts the namespace default account's API token though it never calls " +
+			"the Kubernetes API",
 	},
 }
 
