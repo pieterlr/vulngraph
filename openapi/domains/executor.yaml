@@ -75,7 +75,11 @@ components:
         summary: Run a named executor action (generic admin execution endpoint; an API-key caller also needs a grant from a different admin)
         description: >
           An unknown action or missing/invalid params is rejected (400) before
-          any cloud call.
+          any cloud call, and so is a target outside the connector's own
+          project or subscription: a GCP or Azure project / subscription_id
+          that differs from the connector's, or a gcp_sa_key_disable key_name
+          naming another project or service account. key_name may be a bare
+          key id or projects/{project}/serviceAccounts/{account}/keys/{id}.
         requestBody:
           required: true
           content:
@@ -232,10 +236,10 @@ components:
           decision's outcome. 409 when the fix is already running, awaiting, or
           done. A run stuck in running (a crash mid-call) is never taken over
           automatically; an admin releases it with the mark-failed route.
-          A request authenticated with an API key may only confirm a
-          different admin's live request; a fix that needs no second admin is
-          refused outright (403) on a key, since a key's execution needs a
-          grant: run it from a signed-in session.
+          Session only: a request authenticated with an API key or agent
+          access token gets 403, whether the fix needs one admin or is a
+          different admin's live request, so a request parked for a second
+          admin is confirmed only by a signed-in person.
         parameters:
           - { $ref: '../openapi.yaml#/components/parameters/IdPath' }
         requestBody:
@@ -270,7 +274,9 @@ components:
           recorded result, or cannot be read, verified must be true — the
           admin's attestation that they checked the resource. 409 when the run
           is not running, is younger than 15 minutes, or needs verification.
-          The release is audited as executor.run_marked_failed.
+          The release is audited as executor.run_marked_failed. Session only:
+          an API key or agent access token gets 403, since verified is a
+          person's attestation.
         parameters:
           - { $ref: '../openapi.yaml#/components/parameters/IdPath' }
         requestBody:

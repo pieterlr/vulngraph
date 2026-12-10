@@ -931,7 +931,7 @@ export interface paths {
         put?: never;
         /**
          * Run a decision's fix (admin only)
-         * @description A fix that needs no second admin runs on this admin's yes. One that does runs only as a different admin's confirmation of a live request: its params and grant come from the request, the requester is refused, and the confirming account must be at least EXECUTOR_APPROVER_MIN_ACCOUNT_AGE old. A destructive or irreversible fix needs confirm to equal the dry run's confirm_text. Every attempt that reaches the executor is audited, and so is a refusal of who asked (an API key, the requester confirming, an account under the age floor, a destructive fix with no live request) as executor.refused; a wrong confirm_text or an unknown decision writes no row. Only a fix that actually ran is recorded as the decision's outcome. 409 when the fix is already running, awaiting, or done. A run stuck in running (a crash mid-call) is never taken over automatically; an admin releases it with the mark-failed route. A request authenticated with an API key may only confirm a different admin's live request; a fix that needs no second admin is refused outright (403) on a key, since a key's execution needs a grant: run it from a signed-in session.
+         * @description A fix that needs no second admin runs on this admin's yes. One that does runs only as a different admin's confirmation of a live request: its params and grant come from the request, the requester is refused, and the confirming account must be at least EXECUTOR_APPROVER_MIN_ACCOUNT_AGE old. A destructive or irreversible fix needs confirm to equal the dry run's confirm_text. Every attempt that reaches the executor is audited, and so is a refusal of who asked (an API key, the requester confirming, an account under the age floor, a destructive fix with no live request) as executor.refused; a wrong confirm_text or an unknown decision writes no row. Only a fix that actually ran is recorded as the decision's outcome. 409 when the fix is already running, awaiting, or done. A run stuck in running (a crash mid-call) is never taken over automatically; an admin releases it with the mark-failed route. Session only: a request authenticated with an API key or agent access token gets 403, whether the fix needs one admin or is a different admin's live request, so a request parked for a second admin is confirmed only by a signed-in person.
          */
         post: operations["runDecisionExecution"];
         delete?: never;
@@ -951,7 +951,7 @@ export interface paths {
         put?: never;
         /**
          * Release a stalled run so the fix can be retried (admin only)
-         * @description Marks a run that has been running for more than 15 minutes, or whose status is outcome_unknown (its cloud call was cut off), failed, so a later run click may retry it. An outcome_unknown run always needs verified. A run is never released automatically: a crash mid-call may already have changed the cloud. When the run's audit trail shows an intent row with no result, a recorded result, or cannot be read, verified must be true — the admin's attestation that they checked the resource. 409 when the run is not running, is younger than 15 minutes, or needs verification. The release is audited as executor.run_marked_failed.
+         * @description Marks a run that has been running for more than 15 minutes, or whose status is outcome_unknown (its cloud call was cut off), failed, so a later run click may retry it. An outcome_unknown run always needs verified. A run is never released automatically: a crash mid-call may already have changed the cloud. When the run's audit trail shows an intent row with no result, a recorded result, or cannot be read, verified must be true — the admin's attestation that they checked the resource. 409 when the run is not running, is younger than 15 minutes, or needs verification. The release is audited as executor.run_marked_failed. Session only: an API key or agent access token gets 403, since verified is a person's attestation.
          */
         post: operations["markDecisionExecutionFailed"];
         delete?: never;
@@ -1374,7 +1374,10 @@ export interface paths {
         /** List connectors (never includes credentials) */
         get: operations["listConnectors"];
         put?: never;
-        /** Create a connector (admin only) */
+        /**
+         * Create a connector (admin only)
+         * @description Session-only: a request authenticated with an API key or agent access token is refused (403) before the body is read, and audited as auth.api_key_refused.
+         */
         post: operations["createConnector"];
         delete?: never;
         options?: never;
@@ -1927,7 +1930,7 @@ export interface paths {
         put?: never;
         /**
          * Run a named executor action (generic admin execution endpoint; an API-key caller also needs a grant from a different admin)
-         * @description An unknown action or missing/invalid params is rejected (400) before any cloud call.
+         * @description An unknown action or missing/invalid params is rejected (400) before any cloud call, and so is a target outside the connector's own project or subscription: a GCP or Azure project / subscription_id that differs from the connector's, or a gcp_sa_key_disable key_name naming another project or service account. key_name may be a bare key id or projects/{project}/serviceAccounts/{account}/keys/{id}.
          */
         post: operations["executorExecute"];
         delete?: never;
@@ -3450,7 +3453,7 @@ export interface components {
             until: string;
             /** @description LLM_MONTHLY_BUDGET_USD — the cap on ALL spend this month, which gates background work (reasoning, adjudication, CT triage, agents). 0 means unlimited. */
             monthly_budget_usd: number;
-            /** @description LLM_INTERACTIVE_MONTHLY_BUDGET_USD — the cap on interactive spend only (chat, NL query, refine, template generation). Background spend never counts against it. 0 means unlimited. */
+            /** @description LLM_INTERACTIVE_MONTHLY_BUDGET_USD — the cap on interactive spend only (chat, NL graph query, decision refine). Background spend never counts against it. 0 means unlimited. */
             interactive_budget_usd: number;
             /** @description LLM_USER_DAILY_BUDGET_USD — the cap on one user's interactive spend per UTC day. 0 means unlimited. */
             user_daily_budget_usd: number;
@@ -6431,6 +6434,7 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            429: components["responses"]["TooManyRequests"];
         };
     };
     translateQuery: {

@@ -242,6 +242,11 @@ the proxy.
   logged as `SECURITY: existing account bound to an SSO identity by email`,
   with the account's id, email and role: review those lines after enabling the
   mode.
+- **Google tokens must carry an allowed `hd`.** With the issuer
+  `https://accounts.google.com` and `OAUTH2_PROXY_ALLOWED_DOMAINS` set, the
+  token's `hd` claim (the Workspace domain that manages the account) must name
+  an allowed domain, as on the direct Google sign-in. A consumer Google account
+  registered on a company address carries no `hd` and is refused.
 - **Use a dedicated oauth2-proxy instance and OAuth client id for Vulngraph.** The
   audience check only proves the token was issued to that client id. If other
   applications share it, an ID token one of them received (and may log or
@@ -346,6 +351,9 @@ key and the route:
 - `POST /api/users`, `PATCH`/`DELETE /api/users/{id}` and
   `POST /api/users/{id}/revoke-sessions`, so a leaked admin key cannot create
   or promote an account that keeps access after the key is revoked.
+- `POST /api/connectors`: a key cannot register a credential, role or
+  endpoint that Vulngraph then uses on every sync, or add a source whose
+  assets and findings the graph trusts.
 - `PUT /api/connectors/{id}/mode`, `POST /api/connectors/{id}/purge` and
   `DELETE /api/connectors/{id}`: a key cannot make a connector `read_write`,
   or destroy a connector's assets, findings and edges.
@@ -362,6 +370,12 @@ key and the route:
   on the asset and may not mark a pod that belongs to a workload; an asset holds at most 200 marks.
   A person's confirm, dismiss or clear names the revision of the mark they read and is refused with
   409 if an agent replaced it since ([runtime events](runtime-events.md#marking-a-signal-as-expected)).
+- `POST /api/decisions/{id}/execution/run` and
+  `POST /api/decisions/{id}/execution/mark-failed`: a key cannot run a
+  decision's fix, confirm a fix another admin requested, or attest that a
+  stalled run's resource was checked. A request parked for a second admin
+  is confirmed only by a signed-in person ([ADR 087](adr/087-no-autonomous-remediation.md#second-admin-is-a-signed-in-person)).
+  The executor refuses a key on both as well (`executor.refused`).
 - `POST /api/queue/resolve` (below).
 
 Suppressions and manual resolves on a key get the rules MCP
@@ -377,7 +391,7 @@ session the same routes keep their normal limits (any finding, up to 365
 days).
 
 Other admin writes stay open to an admin key, audited where the
-[audit trail](#what-is-recorded) says so: connector create, sync and
+[audit trail](#what-is-recorded) says so: connector sync and
 connection test; alert channels (including repointing a webhook channel);
 saved queries; intel domains and phishing
 triage; unsuppressing; decision refinement. Give agents read-scoped keys
@@ -518,9 +532,10 @@ switch does not reach:
 - `graph user token`, which mints a session with no password or TOTP step
   (it needs the database and `GRAPH_SECRET_KEY`);
 - SSO sessions, whose second factor is the IdP's;
-- API keys, which carry no second factor. They cannot mint grants, resolve
-  the queue, manage users and keys, change a connector's mode, purge or
-  delete a connector, or change the approval policy (see API keys).
+- API keys, which carry no second factor. They cannot mint grants, run or
+  confirm a decision's fix, resolve the queue, manage users and keys, create
+  a connector, change its mode, purge or delete it, or change the approval
+  policy (see API keys).
 
 To enforce MFA for every admin, enforce it where people sign in:
 
@@ -595,6 +610,11 @@ proxy or ingress that terminates TLS, and do not publish `ADDR` directly.
   run them. To bound that, keep the execution principal's IAM to the
   actions and resources you want remediated, and keep connectors `read_only`
   unless they need to remediate.
+  A GCP or Azure action runs only in its connector's own project or
+  subscription, even when the execution principal can reach further: a
+  `project` or `subscription_id` that differs from the connector's is refused
+  (400), and so is a `gcp_sa_key_disable` key name in another project or on a
+  service account other than the one requested.
   Every execution is audited: an intent row is written before the cloud call
   (if it cannot be written the call is refused) and a result row after it.
   Rows carry the acting user's id (`actor_user_id`), not only a display name.
@@ -633,8 +653,9 @@ proxy or ingress that terminates TLS, and do not publish `ADDR` directly.
   answer 403 to a key for any action, connector or decision state; a body
   that does not parse, or an approvals body with no `connector_id` or
   `action`, is a 400 first, and mints nothing either). A
-  decision fix that needs no second admin is refused outright on a key (403):
-  run it from a session. A key may only confirm another admin's live request.
+  decision is never run on a key (403), whether its fix needs one admin or is
+  another admin's live request waiting for a second: both clicks are a
+  signed-in session's, and so is releasing a stalled run.
   Each of these refusals is audited as `executor.refused`, with the key
   owner as the actor.
 - MCP write tools (`suppress_finding`, `execute_action`) check for the admin
@@ -651,7 +672,7 @@ proxy or ingress that terminates TLS, and do not publish `ADDR` directly.
   ClickHouse fallback; the ClickHouse BFS fallback only runs parameterised
   SELECTs. Caller Cypher runs on a two-connection pool that scheduled
   detections also use, so `POST /api/graph/cypher`, the query-health and DSPM
-  routes and `run_cypher` share a per-user budget
+  routes, `run_cypher` and the structured `POST /api/graph/query` share a per-user budget
   (`CYPHER_RATE_LIMIT_PER_USER`, default 30 a minute; 429 with `Retry-After`).
   There is no queue or per-user concurrency cap, so several users sending slow
   queries can still hold both connections for the engine timeout.
@@ -964,7 +985,7 @@ If you need tamper-evidence:
 - Keep Postgres, ClickHouse and the worker RPC off public networks.
 - The chart's bundled Postgres and ClickHouse are plaintext on the pod network
   until you give them certificates (`postgres.tlsSecret` with `sslMode`,
-  `clickhouse.tlsSecret` with `secure`; see
+  `clickhouse.tlsSecret` with `secure` and `tlsVerify`; see
   [deploy/README.md](../deploy/README.md#datastores--in-cluster-default)).
   Docker Compose connects in plaintext (`sslmode=disable`) on its own network.
 - Vulngraph also calls out on its own: threat-intel feeds (CISA KEV, EPSS, OSV,

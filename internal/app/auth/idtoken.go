@@ -7,15 +7,12 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -39,11 +36,7 @@ type idTokenVerifier struct {
 	// included (workload tokens; see WorkloadVerifier).
 	httpsOnly bool
 
-	fetchMu   sync.Mutex // one key-set fetch at a time
-	mu        sync.RWMutex
-	keys      map[string]jwkKey // kid → key and its declared alg
-	fetched   time.Time         // last successful key fetch
-	attempted time.Time         // last fetch attempt, bounds refetch on unknown kid
+	keyCache
 }
 
 const (
@@ -102,7 +95,16 @@ type idTokenClaims struct {
 	EmailVerified *flexBool  `json:"email_verified"`
 	Groups        stringList `json:"groups"`
 	AZP           string     `json:"azp"`
+	HostedDomain  string     `json:"hd"`
 	jwt.RegisteredClaims
+}
+
+// idTokenAttrs is what a verified ID token asserts beyond the identity.
+type idTokenAttrs struct {
+	Groups []string
+	// HostedDomain is Google's hd claim: the Workspace domain that manages the
+	// account. Empty for a consumer account and for other IdPs.
+	HostedDomain string
 }
 
 // stringList accepts a JSON array of strings or a single string: IdPs differ
@@ -124,19 +126,19 @@ func (s *stringList) UnmarshalJSON(data []byte) error {
 }
 
 // Verify checks signature, issuer, audience, authorized party and expiry and
-// returns the identity and groups the token asserts.
+// returns the identity and attributes the token asserts.
 //
 // email_verified must be true, as in identityFromUserInfo: the first token
 // sign-in binds an existing unbound account by its email, so an IdP that lets
 // users set an unverified address (Azure AD "nOAuth") would otherwise hand
 // over whichever account owns it. allowUnverified is the opt-out for IdPs
 // that never send the claim.
-func (v *idTokenVerifier) Verify(ctx context.Context, raw string) (OIDCIdentity, []string, error) {
+func (v *idTokenVerifier) Verify(ctx context.Context, raw string) (OIDCIdentity, idTokenAttrs, error) {
 	if v.configErr != nil {
-		return OIDCIdentity{}, nil, fmt.Errorf("idtoken: %w", v.configErr)
+		return OIDCIdentity{}, idTokenAttrs{}, fmt.Errorf("idtoken: %w", v.configErr)
 	}
 	if err := v.refreshKeys(ctx, false); err != nil {
-		return OIDCIdentity{}, nil, fmt.Errorf("idtoken: key refresh: %w", err)
+		return OIDCIdentity{}, idTokenAttrs{}, fmt.Errorf("idtoken: key refresh: %w", err)
 	}
 	var claims idTokenClaims
 	_, err := jwt.ParseWithClaims(raw, &claims, func(t *jwt.Token) (any, error) { return v.key(ctx, t) },
@@ -147,24 +149,24 @@ func (v *idTokenVerifier) Verify(ctx context.Context, raw string) (OIDCIdentity,
 		jwt.WithValidMethods(idTokenMethods),
 	)
 	if err != nil {
-		return OIDCIdentity{}, nil, fmt.Errorf("idtoken: %w", err)
+		return OIDCIdentity{}, idTokenAttrs{}, fmt.Errorf("idtoken: %w", err)
 	}
 	// OIDC Core 3.1.3.7: with several audiences azp must name this client, and
 	// a present azp must match it — otherwise the token was issued to another
 	// client that merely listed this one.
 	if (len(claims.Audience) > 1 || claims.AZP != "") && claims.AZP != v.audience {
-		return OIDCIdentity{}, nil, fmt.Errorf("idtoken: azp %q is not this client", claims.AZP)
+		return OIDCIdentity{}, idTokenAttrs{}, fmt.Errorf("idtoken: azp %q is not this client", claims.AZP)
 	}
 	if claims.Subject == "" || claims.Email == "" {
-		return OIDCIdentity{}, nil, fmt.Errorf("idtoken: token lacks sub or email")
+		return OIDCIdentity{}, idTokenAttrs{}, fmt.Errorf("idtoken: token lacks sub or email")
 	}
 	verified := claims.EmailVerified != nil && bool(*claims.EmailVerified)
 	absentButAllowed := v.allowUnverified && claims.EmailVerified == nil
 	if !verified && !absentButAllowed {
-		return OIDCIdentity{}, nil, ErrEmailNotVerified
+		return OIDCIdentity{}, idTokenAttrs{}, ErrEmailNotVerified
 	}
 	id := OIDCIdentity{Issuer: v.issuer, Subject: claims.Subject, Email: NormalizeEmail(claims.Email)}
-	return id, claims.Groups, nil
+	return id, idTokenAttrs{Groups: claims.Groups, HostedDomain: claims.HostedDomain}, nil
 }
 
 // jwkKey is a published verification key with the algorithm its JWK declares
@@ -194,99 +196,18 @@ func (k jwkKey) accepts(method string) bool {
 	return true
 }
 
-// key returns the verification key for t, refetching the key set once (rate
-// limited) when the kid is unknown — the IdP rotated its keys.
+// key returns the verification key for t from the issuer's published set.
 func (v *idTokenVerifier) key(ctx context.Context, t *jwt.Token) (any, error) {
-	kid, _ := t.Header["kid"].(string)
-	k, ok := v.lookup(kid)
-	if !ok {
-		if err := v.refreshKeys(ctx, true); err != nil {
-			return nil, fmt.Errorf("idtoken: key refresh: %w", err)
-		}
-		if k, ok = v.lookup(kid); !ok {
-			return nil, fmt.Errorf("idtoken: unknown key id %q", kid)
-		}
-	}
-	if !k.accepts(t.Method.Alg()) {
-		return nil, fmt.Errorf("idtoken: key %q does not allow algorithm %s", kid, t.Method.Alg())
-	}
-	return k.pub, nil
-}
-
-// lookup returns the cached key for kid, never one older than idTokenKeyMaxAge.
-func (v *idTokenVerifier) lookup(kid string) (jwkKey, bool) {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-	if time.Since(v.fetched) >= idTokenKeyMaxAge {
-		return jwkKey{}, false
-	}
-	k, ok := v.keys[kid]
-	return k, ok
-}
-
-// refreshKeys makes sure a key set younger than idTokenKeyMaxAge is cached,
-// fetching at most one set at a time and at most once per idTokenRefetchMinGap.
-// Concurrent callers wait on the fetch in flight and re-check its result. A
-// failing IdP therefore cannot keep a stale set alive: past idTokenKeyMaxAge
-// the keys are refused however many retry cycles have passed.
-func (v *idTokenVerifier) refreshKeys(ctx context.Context, unknownKid bool) error {
-	if v.keysState(unknownKid) == keysFresh {
-		return nil
-	}
-	v.fetchMu.Lock()
-	defer v.fetchMu.Unlock()
-	switch v.keysState(unknownKid) {
-	case keysFresh, keysUsableInGap:
-		// Fresh (a concurrent caller just refreshed), or fetched or attempted
-		// within the last minute: an unknown kid or a failing IdP must not
-		// turn every request into a fetch.
-		return nil
-	case keysUnavailableInGap:
-		return errors.New("signing keys unavailable (last fetch failed)")
-	}
-	v.mu.Lock()
-	v.attempted = time.Now()
-	v.mu.Unlock()
-
-	// The fetch outlives the request that triggered it: a client hanging up
-	// mid-fetch must not leave the attempt marked failed and refuse every
-	// sign-in until the refetch gap passes.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), idTokenFetchTimeout)
-	defer cancel()
-	keys, err := v.fetchKeys(ctx)
+	k, err := v.verificationKey(ctx, t, v.fetchKeys)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("idtoken: %w", err)
 	}
-	v.mu.Lock()
-	v.keys = keys
-	v.fetched = time.Now()
-	v.mu.Unlock()
-	return nil
+	return k, nil
 }
 
-type keysState int
-
-const (
-	keysStale keysState = iota // fetch now
-	keysFresh
-	keysUsableInGap      // cached keys still allowed, and a fetch was attempted recently
-	keysUnavailableInGap // no usable keys, and a fetch was attempted recently
-)
-
-func (v *idTokenVerifier) keysState(unknownKid bool) keysState {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-	age := time.Since(v.fetched)
-	have := len(v.keys) > 0 && age < idTokenKeyMaxAge
-	switch {
-	case have && age < idTokenKeyTTL && !unknownKid:
-		return keysFresh
-	case time.Since(v.attempted) < idTokenRefetchMinGap && have:
-		return keysUsableInGap
-	case time.Since(v.attempted) < idTokenRefetchMinGap:
-		return keysUnavailableInGap
-	}
-	return keysStale
+// refreshKeys keeps the issuer's key set cached (see keyCache.refresh).
+func (v *idTokenVerifier) refreshKeys(ctx context.Context, unknownKid bool) error {
+	return v.refresh(ctx, unknownKid, v.fetchKeys)
 }
 
 // fetchKeys reads the discovery document and then the key set it names.
@@ -338,9 +259,6 @@ func (v *idTokenVerifier) fetchKeys(ctx context.Context) (map[string]jwkKey, err
 			}
 		}
 	}
-	if len(keys) == 0 {
-		return nil, errors.New("jwks: no usable signing keys")
-	}
 	return keys, nil
 }
 
@@ -348,22 +266,7 @@ func (v *idTokenVerifier) getJSON(ctx context.Context, url string, out any) erro
 	if v.httpsOnly && !strings.HasPrefix(url, "https://") {
 		return fmt.Errorf("getJSON: %s is not https", url)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return fmt.Errorf("getJSON: %w", err)
-	}
-	resp, err := v.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("getJSON: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("getJSON: %s: status %d", url, resp.StatusCode)
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out); err != nil {
-		return fmt.Errorf("getJSON: %w", err)
-	}
-	return nil
+	return getKeyJSON(ctx, v.client, url, out)
 }
 
 func jwkToRSA(nB64, eB64 string) (*rsa.PublicKey, error) {

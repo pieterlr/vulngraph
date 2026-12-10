@@ -3798,11 +3798,18 @@ var mutations = []Mutation{
 		Why:  "an API key mints grants, so an agent holding two admins' keys approves its own execution with no person involved",
 	},
 	{
-		Guard: "TestRunDecision_APIKeyNeedsADifferentAdminsRequest", Pkg: "./internal/app/executor",
+		Guard: "TestRunDecision_APIKeyIsRefusedAtEveryClick", Pkg: "./internal/app/executor",
 		File: "internal/app/executor/service_decision.go",
 		Old:  "\tif viaAPIKey(ctx) {\n\t\treturn DecisionRun{}, ExecutionResult{}, s.refuseDecision(ctx, \"run_decision\"",
 		New:  "\tif false && viaAPIKey(ctx) {\n\t\treturn DecisionRun{}, ExecutionResult{}, s.refuseDecision(ctx, \"run_decision\"",
-		Why:  "an API key's ungranted decision run is claimed and marked failed instead of refused up front",
+		Why:  "an agent's key redeems a grant parked for a second admin, so a two-person fix runs with one person",
+	},
+	{
+		Guard: "TestMarkStalledRunFailed_APIKeyIsRefused", Pkg: "./internal/app/executor",
+		File: "internal/app/executor/service_stalled.go",
+		Old:  "\tif viaAPIKey(ctx) {\n\t\treturn DecisionRun{}, s.refuseDecision(ctx, \"mark_stalled_run_failed\"",
+		New:  "\tif false && viaAPIKey(ctx) {\n\t\treturn DecisionRun{}, s.refuseDecision(ctx, \"mark_stalled_run_failed\"",
+		Why:  "an agent's key releases a stalled run, attesting a cloud check no person made, and the retry may run the mutation twice",
 	},
 	{
 		Guard: "TestRunDecisionREST_APIKey_403", Pkg: "./internal/app/executor",
@@ -4110,14 +4117,14 @@ var mutations = []Mutation{
 	},
 	{
 		Guard: "TestIDTokenVerifier_RefetchIsRateLimited", Pkg: "./internal/app/auth",
-		File: "internal/app/auth/idtoken.go",
-		Old:  "	v.attempted = time.Now()\n",
+		File: "internal/app/auth/keycache.go",
+		Old:  "	c.attempted = time.Now()\n",
 		New:  "",
 		Why:  "every token with an unknown kid triggers a discovery and JWKS fetch against the IdP",
 	},
 	{
 		Guard: "TestIDTokenVerifier_FetchSurvivesRequestCancellation", Pkg: "./internal/app/auth",
-		File: "internal/app/auth/idtoken.go",
+		File: "internal/app/auth/keycache.go",
 		Old:  "context.WithTimeout(context.WithoutCancel(ctx), idTokenFetchTimeout)",
 		New:  "context.WithTimeout(ctx, idTokenFetchTimeout)",
 		Why:  "a client hanging up during the cold-start key fetch fails every sign-in until the refetch gap passes",
@@ -4464,8 +4471,8 @@ var mutations = []Mutation{
 	},
 	{
 		Guard: "TestIDTokenVerifier_NoKeysBackoff", Pkg: "./internal/app/auth",
-		File: "internal/app/auth/idtoken.go",
-		Old:  "	case time.Since(v.attempted) < idTokenRefetchMinGap:\n		return keysUnavailableInGap\n",
+		File: "internal/app/auth/keycache.go",
+		Old:  "	case time.Since(c.attempted) < idTokenRefetchMinGap:\n		return keysUnavailableInGap\n",
 		New:  "	case false:\n		return keysUnavailableInGap\n",
 		Why:  "while the IdP is down every sign-in attempt fires a discovery request at it",
 	},
@@ -5327,18 +5334,27 @@ var mutations = []Mutation{
 		File: "deploy/helm-chart/graph/templates/secret.yaml",
 		Old: "  {{- if .Values.config.diskScanEnabled }}\n" +
 			"  # Seals disk-scan credentials for the scanner pod. Derived from secretKey, like\n" +
-			"  # the ladybug RPC secret, so it reveals nothing about it; set\n" +
+			"  # the ladybug RPC secret, so it reveals nothing about it: the whole 64-hex\n" +
+			"  # SHA-256 digest, which the binary reads as the 32 key bytes. Set\n" +
 			"  # secret.diskScanEnvelopeKey (base64 of 32 bytes) for an independent one.\n" +
 			"  # Rendered only when disk scanning is on: off means no key exists at all.\n" +
-			"  disk-scan-envelope-key: {{ default (printf \"disk-scan-envelope|%s\" .Values.secret.secretKey | sha256sum | trunc 32 | b64enc) .Values.secret.diskScanEnvelopeKey | quote }}\n" +
+			"  disk-scan-envelope-key: {{ default (printf \"disk-scan-envelope|%s\" .Values.secret.secretKey | sha256sum) .Values.secret.diskScanEnvelopeKey | quote }}\n" +
 			"  {{- end }}\n",
 		New: "  # Seals disk-scan credentials for the scanner pod. Derived from secretKey, like\n" +
-			"  # the ladybug RPC secret, so it reveals nothing about it; set\n" +
+			"  # the ladybug RPC secret, so it reveals nothing about it: the whole 64-hex\n" +
+			"  # SHA-256 digest, which the binary reads as the 32 key bytes. Set\n" +
 			"  # secret.diskScanEnvelopeKey (base64 of 32 bytes) for an independent one.\n" +
 			"  # Rendered only when disk scanning is on: off means no key exists at all.\n" +
-			"  disk-scan-envelope-key: {{ default (printf \"disk-scan-envelope|%s\" .Values.secret.secretKey | sha256sum | trunc 32 | b64enc) .Values.secret.diskScanEnvelopeKey | quote }}\n",
+			"  disk-scan-envelope-key: {{ default (printf \"disk-scan-envelope|%s\" .Values.secret.secretKey | sha256sum) .Values.secret.diskScanEnvelopeKey | quote }}\n",
 		Why: "the disk-scan envelope key is rendered into the Secret even with disk scanning off, so \"off\" still " +
 			"leaves a credential-sealing key in the cluster",
+	},
+	{
+		Guard: "TestChartDerivedEnvelopeKeyKeepsTheFullDigest", Pkg: "./cmd/graph",
+		File: "deploy/helm-chart/graph/templates/secret.yaml",
+		Old:  "secretKey | sha256sum) .Values.secret.diskScanEnvelopeKey",
+		New:  "secretKey | sha256sum | trunc 32 | b64enc) .Values.secret.diskScanEnvelopeKey",
+		Why:  "the derived disk-scan envelope key keeps 32 hex characters of the digest, so it holds 128 bits instead of 256",
 	},
 	{
 		Guard: "TestChartFrameworksDirOnlyWhenConfigured", Pkg: "./cmd/graph",

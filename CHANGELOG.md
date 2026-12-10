@@ -28,7 +28,7 @@ contain breaking changes; they are called out in its entry.
   action. Disabling or deleting the identity ends its tokens at once. Off by default; API keys are
   unaffected.
 - Oracle Cloud posture checks mapped control by control to the CIS Oracle Cloud Infrastructure
-  Foundations Benchmark 3.1.2: 43 checks across IAM policies, local-user MFA, API key, secret
+  Foundations Benchmark 3.1.2: 44 checks across IAM policies, local-user MFA, API key, secret
   key and auth token age, security list and network security group exposure, the default security
   list, Compute instance metadata, Secure Boot and in-transit encryption, Events notification
   rules, subscriptions, flow and bucket write logs, Cloud Guard, Vault key rotation, customer-managed
@@ -119,9 +119,42 @@ contain breaking changes; they are called out in its entry.
   frameworks from a directory. A file that does not parse, maps a control that does not exist
   or reuses a framework id stops `serve` at startup, naming the file. The framework API
   and that section show each framework's source.
+- Breaking: running a decision's fix (`POST /api/decisions/{id}/execution/run`) and releasing a
+  stalled run (`.../execution/mark-failed`) take a signed-in session. An API key or agent access
+  token gets 403, including as the second admin of another admin's request
+  ([ADR 087](docs/adr/087-no-autonomous-remediation.md#second-admin-is-a-signed-in-person)).
+- Breaking: creating a connector (`POST /api/connectors`) takes a signed-in session; an API key or
+  agent access token gets 403. `graph bootstrap` needs an admin's session token in
+  `GRAPH_ADMIN_TOKEN` (`graph user token`), not an API key.
+- The Helm chart's derived disk-scan envelope key (no `secret.diskScanEnvelopeKey` set) is now
+  the full SHA-256 digest, 64 hex characters, which `DISK_SCAN_ENVELOPE_KEY` accepts alongside
+  base64. It was 32 hex characters, so it held 128 bits instead of 256. The value changes on
+  upgrade: nothing durable is sealed under it, but volume jobs queued under the old key
+  before the worker and scanner restart record a read error and the next hourly plan reads
+  those volumes again. A key you set yourself is unchanged.
+- The bundled ClickHouse's TLS can check the server certificate: `clickhouse.tlsVerify` mounts
+  the `clickhouse.tlsSecret`'s `ca.crt` into the graph pods and names it in the DSN's new
+  `ca_file` parameter, in place of `skip_verify=true`. A ClickHouse DSN takes
+  `ca_file=<path>` to check the certificate against that CA bundle. The hardened overlay turns
+  it on and `hardened: true` refuses to render without it, so a hardened install whose
+  ClickHouse Secret has no `ca.crt` must add one before upgrading.
+
+### Removed
+
+- Nuclei active scanning, the template editor and template APIs, scan profiles and schedules, the
+  generic scan-import API and the MCP `start_profile_scan` tool
+  ([ADR 097](docs/adr/097-retire-external-scanning.md)). The removed endpoints answer 404.
+  The application no longer reads `NUCLEI_*` or `SCAN_ALLOW_INTERNAL_TARGETS`, so setting them has
+  no effect (a `hardened: true` chart still refuses to render with the latter set).
+  Migration 7 disables saved profiles and cancels unfinished external-scan jobs; existing Nuclei
+  findings, past runs and audit records stay readable as history.
 
 ### Fixed
 
+- GCP and Azure executor actions stay inside their connector's project and subscription. A
+  `project` or `subscription_id` that differs from the connector's is refused, and
+  `gcp_sa_key_disable` takes a bare key id (built into the full name in the connector's project) or
+  a full key name in that project and on the requested service account.
 - Expected marks: confirm, dismiss and clear name the mark's revision and are refused with 409 if it
   changed since it was read. Marks carry their own asset id, and a pod's page sets new marks on its
   workload. An agent may suggest a mark only for a rule that has events on the asset, and not for a

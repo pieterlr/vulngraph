@@ -363,7 +363,9 @@ func newMux(h Handlers) *http.ServeMux {
 	// return rows is itself information about the estate.
 	mux.HandleFunc("GET /api/graph/queries/health", authH.RequireAuth(cypherPool(h.Explore.QueryHealth)))
 	mux.HandleFunc("GET /api/graph/stats", authH.RequireAuth(h.Explore.Stats))
-	mux.HandleFunc("POST /api/graph/query", authH.RequireAuth(h.Explore.Query))
+	// Each spec is up to steps x hops neighbour reads, so it spends from the
+	// same per-user budget as caller Cypher.
+	mux.HandleFunc("POST /api/graph/query", authH.RequireAuth(cypherPool(h.Explore.Query)))
 	mux.HandleFunc("POST /api/graph/translate", authH.RequireAuth(llm(h.Explore.Translate)))
 	mux.HandleFunc("GET /api/graph/expand", authH.RequireAuth(h.Explore.Expand))
 	mux.HandleFunc("POST /api/graph/cypher", authH.RequireAuth(cypherPool(h.Explore.Cypher)))
@@ -382,7 +384,9 @@ func newMux(h Handlers) *http.ServeMux {
 	mux.Handle("/", web.Handler())
 
 	mux.HandleFunc("GET /api/connectors", authH.RequireAuth(h.Connector.List))
-	mux.HandleFunc("POST /api/connectors", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.Connector.Create)))
+	// Session-only like the other connector credential writes: a connector
+	// is a credential, role or endpoint the platform then uses on every sync.
+	mux.HandleFunc("POST /api/connectors", authH.RequireAuth(authH.RequireSession(auth.RequireRole(auth.RoleAdmin, h.Connector.Create))))
 	mux.HandleFunc("DELETE /api/connectors/{id}", authH.RequireAuth(authH.RequireSession(auth.RequireRole(auth.RoleAdmin, h.Connector.Delete))))
 	mux.HandleFunc("POST /api/connectors/{id}/purge", authH.RequireAuth(authH.RequireSession(auth.RequireRole(auth.RoleAdmin, h.Connector.Purge))))
 	mux.HandleFunc("POST /api/connectors/{id}/sync", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.Connector.TriggerSync)))
@@ -405,11 +409,13 @@ func newMux(h Handlers) *http.ServeMux {
 		// Approve-and-run from the decision panel — the same executor path,
 		// with the decision supplying connector, action and params. Admin-only,
 		// reads included: the plan names connectors and the run's audit rows.
+		// Run and mark-failed are a signed-in person's (ADR 087): a key never
+		// confirms another admin's request or attests a stalled run's state.
 		mux.HandleFunc("GET /api/decisions/{id}/execution", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.Executor.PlanDecision)))
 		mux.HandleFunc("POST /api/decisions/{id}/execution/dry-run", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.Executor.DryRunDecision)))
 		mux.HandleFunc("POST /api/decisions/{id}/execution/request", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.Executor.RequestDecisionApproval)))
-		mux.HandleFunc("POST /api/decisions/{id}/execution/run", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.Executor.RunDecision)))
-		mux.HandleFunc("POST /api/decisions/{id}/execution/mark-failed", authH.RequireAuth(auth.RequireRole(auth.RoleAdmin, h.Executor.MarkStalledRunFailed)))
+		mux.HandleFunc("POST /api/decisions/{id}/execution/run", authH.RequireAuth(authH.RequireSession(auth.RequireRole(auth.RoleAdmin, h.Executor.RunDecision))))
+		mux.HandleFunc("POST /api/decisions/{id}/execution/mark-failed", authH.RequireAuth(authH.RequireSession(auth.RequireRole(auth.RoleAdmin, h.Executor.MarkStalledRunFailed))))
 	}
 
 	// Cost data — live AWS Cost Explorer snapshots and anomaly detection.
