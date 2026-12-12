@@ -251,8 +251,9 @@ func TestAgentWork_AccountLimitedAgentSeesOnlyItsOwnWork(t *testing.T) {
 	q, err = svc.Queue(limited, nil, 0)
 	require.NoError(t, err)
 	require.NotContains(t, workIDs(q), review.ID)
+	// Out of scope reads as absent, so the refusal names nothing about the change.
 	_, err = svc.Claim(limited, review.ID)
-	require.ErrorIs(t, err, ErrWrongState)
+	require.ErrorIs(t, err, ErrNotFound)
 }
 
 type stubPlanner struct {
@@ -270,6 +271,8 @@ func (s *stubPlanner) DescribePlan(_ context.Context, connectorID string, action
 	}
 	return executor.PlanPreview{Plan: plan, PlanHash: executor.PlanFingerprint(plan), Params: params}, nil
 }
+
+func (s *stubPlanner) CheckApprover(auth.User) error { return nil }
 
 func agentCtx(ctx context.Context, userID, keyID string, role auth.Role) context.Context {
 	ctx = auth.ContextWithUser(ctx, auth.User{ID: uuidFor(userID), Email: userID + "@example.com", Role: role, AuthorityVersion: 1})
