@@ -3427,8 +3427,8 @@ var mutations = []Mutation{
 	{
 		Guard: "TestRedirectURIs", Pkg: "./internal/app/mcpauth",
 		File: "internal/app/mcpauth/service.go",
-		Old:  "\t\tif err == nil && q.Scheme == \"http\" && q.Hostname() == p.Hostname() && q.EscapedPath() == p.EscapedPath() && q.RawQuery == p.RawQuery {\n",
-		New:  "\t\tif err == nil && q.Scheme == \"http\" {\n",
+		Old:  "\t\tif candidate == presented {\n\t\t\treturn candidate\n",
+		New:  "\t\tif candidate != \"\" {\n\t\t\treturn presented\n",
 		Why:  "a code could be sent to any local path or loopback host, not the one the client registered",
 	},
 	{
@@ -4757,7 +4757,7 @@ var mutations = []Mutation{
 	{
 		Guard: "TestImageVulnWorker_FailedScanKeepsLastKnownPackagesLive", Pkg: "./internal/jobs",
 		File: "internal/jobs/imagevuln_coverage.go",
-		Old:  "		n, err := w.restampPackageEdges(imageRestampLoadSet(ctx, start/imageEdgeBatch), running)\n",
+		Old:  "		n, err := w.restampPackageEdges(imageRestampLoadSet(ctx, start/imageEdgeBatch), observed)\n",
 		New:  "		n, err := w.restampPackageEdges(imageRestampLoadSet(ctx, start/imageEdgeBatch), nil)\n",
 		Why: "a running image that cannot be scanned lets its runs_package edges age out, and every CVE on " +
 			"its packages is resolved resource_gone while it still runs",
