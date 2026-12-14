@@ -349,9 +349,10 @@ func worker(ctx context.Context, getenv func(string) string) error {
 		findingSvc,
 		assetSvc, // lineage: deploys_to / depends_on edges into a resource
 	).WithFactors(signalRepo). // per-source score breakdown → reason prompt
-					WithEPSS(epssCache).             // live EPSS probability for CVE findings
-					WithRepositoryLineage(assetSvc). // bounded repository deployment lineage
-					WithReasonCacheMetrics(metrics). // planFor cache hit/miss
+					WithEPSS(epssCache).                    // live EPSS probability for CVE findings
+					WithRepositoryLineage(assetSvc).        // bounded repository deployment lineage
+					WithOwnerTagKeys(ownerTagKeys(getenv)). // same owner keys enrich routes by
+					WithReasonCacheMetrics(metrics).        // planFor cache hit/miss
 		// executor.HasExecutableAction is the single source of truth for what
 		// can actually run (respond never imports executor
 		// directly): annotates remediate/modify plans with no wired action
