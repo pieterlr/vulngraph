@@ -100,12 +100,18 @@ func (c *Collector) collectRepoHarvest(ctx context.Context, baseURL, token strin
 			}
 			var dockerfiles []string
 			for p, content := range files {
+				if iacscan.IsCIConfig(p) {
+					repoFindings = append(repoFindings, ciConfigFindings(r, p, content, now)...)
+				}
 				if isDockerfile(p) {
 					if isBuildRecipe(content) {
 						dockerfiles = append(dockerfiles, p)
 						repoFindings = append(repoFindings, dockerfileFindings(r, p, content, now)...)
 					}
 					continue
+				}
+				if keys := exposedAccessKeys(p, content); len(keys) > 0 {
+					repoAssets = append(repoAssets, iac.ProjectDeclaredIdentities(keys, r.FullName, p, now)...)
 				}
 				if ids := iac.HarvestIdentities([]byte(content)); len(ids) > 0 {
 					repoAssets = append(repoAssets, iac.ProjectDeclaredIdentities(ids, r.FullName, p, now)...)
@@ -155,6 +161,20 @@ func dockerfileFindings(r repo, p, content string, now time.Time) []finding.Find
 	out := make([]finding.Finding, 0, len(issues))
 	for _, is := range issues {
 		out = append(out, iacFinding(r, "dockerfile", is, now))
+	}
+	return out
+}
+
+// ciConfigFindings runs the pipeline rules over one CI definition. The file
+// is still harvested for identifiers afterwards; a fixture is skipped.
+func ciConfigFindings(r repo, p, content string, now time.Time) []finding.Finding {
+	if isTestFixturePath(p) {
+		return nil
+	}
+	issues := iacscan.ScanCIConfig(p, content)
+	out := make([]finding.Finding, 0, len(issues))
+	for _, is := range issues {
+		out = append(out, iacFinding(r, "ci_config", is, now))
 	}
 	return out
 }
@@ -213,5 +233,5 @@ func harvestCandidate(p string) bool {
 			return false
 		}
 	}
-	return dockerfile || harvestExtensions[strings.ToLower(path.Ext(p))]
+	return dockerfile || iacscan.IsCIConfig(p) || harvestExtensions[strings.ToLower(path.Ext(p))]
 }

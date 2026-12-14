@@ -4,6 +4,9 @@ import (
 	"context"
 
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +32,7 @@ import (
 	"github.com/vulngraph/vulngraph/internal/reason"
 	"github.com/vulngraph/vulngraph/internal/scanner/contentscan"
 	"github.com/vulngraph/vulngraph/internal/scanner/imagevuln"
+	"github.com/vulngraph/vulngraph/internal/scanner/yarasubset"
 	"github.com/vulngraph/vulngraph/pkg/log"
 	"github.com/vulngraph/vulngraph/pkg/safenet"
 )
@@ -340,32 +344,78 @@ func imageVulnSource(ctx context.Context, getenv func(string) string, feeds jobs
 }
 
 // imageContentScanner reads IMAGE_CONTENT_SCAN (off by default; on searches
-// each image's files for provider secrets) and IMAGE_MALWARE_SHA256_FILE (an
-// optional offline list of known-malware hashes, read once at startup;
-// nothing is fetched). A list that cannot be read does not stop the worker,
+// each image's files for provider secrets), IMAGE_MALWARE_SHA256_FILE (an
+// optional offline list of known-malware hashes) and MALWARE_RULES_FILE (an
+// optional rule file in the yarasubset YARA subset), both read once at startup;
+// nothing is fetched. A list that cannot be read does not stop the worker,
 // whose other jobs do not need it: malware matching is off, the error is
 // logged, and every image's content scan reports itself incomplete for that
 // reason, so no image reads as free of known malware.
 func imageContentScanner(ctx context.Context, getenv func(string) string) (*contentscan.Scanner, error) {
-	switch v := strings.ToLower(strings.TrimSpace(getenv("IMAGE_CONTENT_SCAN"))); v {
+	return contentScannerFor(ctx, getenv, "IMAGE_CONTENT_SCAN")
+}
+
+// diskContentScanner is the VM disk scan's counterpart, switched by
+// DISK_SCAN_CONTENTS and sharing the malware list. Off by default: a disk's
+// file walk reads far more than its package inventory.
+func diskContentScanner(ctx context.Context, getenv func(string) string) (*contentscan.Scanner, error) {
+	return contentScannerFor(ctx, getenv, "DISK_SCAN_CONTENTS")
+}
+
+func contentScannerFor(ctx context.Context, getenv func(string) string, flag string) (*contentscan.Scanner, error) {
+	switch v := strings.ToLower(strings.TrimSpace(getenv(flag))); v {
 	case "", "off", "false", "0":
 		return nil, nil
 	case "on", "true", "1":
 	default:
-		return nil, fmt.Errorf("imageContentScanner: IMAGE_CONTENT_SCAN must be on or off, not %q", v)
+		return nil, fmt.Errorf("contentScannerFor: %s must be on or off, not %q", flag, v)
 	}
-	path := strings.TrimSpace(getenv("IMAGE_MALWARE_SHA256_FILE"))
+	sc := contentscan.New(contentscan.Limits{}, nil)
+	if path := strings.TrimSpace(getenv("IMAGE_MALWARE_SHA256_FILE")); path != "" {
+		list, err := contentscan.LoadMalwareList(path)
+		if err != nil {
+			log.FromContext(ctx).Error().Err(err).Str("path", path).
+				Msg("IMAGE_MALWARE_SHA256_FILE could not be used; malware matching is off and every image content scan reports itself incomplete")
+			sc.WithMalwareUnavailable("the malware hash list IMAGE_MALWARE_SHA256_FILE could not be read, so no file was matched against it")
+		} else {
+			sc = contentscan.New(contentscan.Limits{}, list)
+		}
+	}
+	return withMalwareRules(ctx, getenv, sc), nil
+}
+
+// withMalwareRules attaches MALWARE_RULES_FILE, a rule file in the YARA subset
+// the yarasubset package documents. A file that cannot be read or uses a
+// construct the subset lacks does not stop the worker: matching by rules is off
+// and every content scan reports itself incomplete for that reason.
+func withMalwareRules(ctx context.Context, getenv func(string) string, sc *contentscan.Scanner) *contentscan.Scanner {
+	path := strings.TrimSpace(getenv("MALWARE_RULES_FILE"))
 	if path == "" {
-		return contentscan.New(contentscan.Limits{}, nil), nil
+		return sc
 	}
-	list, err := contentscan.LoadMalwareList(path)
+	raw, err := readRuleFile(path)
+	if err == nil {
+		var set *yarasubset.RuleSet
+		if set, err = yarasubset.Parse(raw); err == nil {
+			return sc.WithRules(set)
+		}
+	}
+	log.FromContext(ctx).Error().Err(err).Str("path", path).
+		Msg("MALWARE_RULES_FILE could not be used; rule matching is off and every content scan reports itself incomplete")
+	return sc.WithRulesUnavailable("the malware rule file MALWARE_RULES_FILE could not be used, so no file was matched against it")
+}
+
+func readRuleFile(path string) (string, error) {
+	f, err := os.Open(filepath.Clean(path))
 	if err != nil {
-		log.FromContext(ctx).Error().Err(err).Str("path", path).
-			Msg("IMAGE_MALWARE_SHA256_FILE could not be used; malware matching is off and every image content scan reports itself incomplete")
-		return contentscan.New(contentscan.Limits{}, nil).
-			WithMalwareUnavailable("the malware hash list IMAGE_MALWARE_SHA256_FILE could not be read, so no file was matched against it"), nil
+		return "", fmt.Errorf("readRuleFile: %w", err)
 	}
-	return contentscan.New(contentscan.Limits{}, list), nil
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, yarasubset.MaxRuleBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("readRuleFile: %w", err)
+	}
+	return string(b), nil
 }
 
 // imageScanMaxStream reads IMAGE_SCAN_MAX_STREAM_GIB, the uncompressed layer
@@ -392,7 +442,11 @@ const registryDialTimeout = 30 * time.Second
 // not silently acquire whatever registry credentials happen to be on the pod
 // and present them to a registry an attacker-influenced image ref names.
 func registryKeychain(getenv func(string) string, connectors connectorLister) authn.Keychain {
-	chain := []authn.Keychain{&imagevuln.ECRKeychain{Tokens: newECRTokenSource(connectors)}, google.Keychain}
+	chain := []authn.Keychain{
+		&imagevuln.ECRKeychain{Tokens: newECRTokenSource(connectors)},
+		&imagevuln.ACRKeychain{Tokens: newACRTokenSource(connectors)},
+		google.Keychain,
+	}
 	if strings.EqualFold(strings.TrimSpace(getenv("IMAGE_REGISTRY_DOCKER_KEYCHAIN")), "true") {
 		chain = append(chain, authn.DefaultKeychain)
 	}

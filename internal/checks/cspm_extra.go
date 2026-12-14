@@ -337,6 +337,11 @@ func cspmExtraChecks() []Check {
 		// S3
 		// EC2
 		awsEC2NoIAMRole,
+		awsEC2UserDataSecret,
+		awsEC2DiskSecret, azureVMDiskSecret, awsEC2DiskMalware, azureVMDiskMalware,
+		azureACRAdminUser, azureACRAnonymousPull,
+		gcpGCEMetadataSecret,
+		gcpCloudBuildTriggerSecret,
 		// Security groups
 		awsSGOpenDatabasePorts,
 		awsSGOpenAllPorts,

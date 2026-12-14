@@ -307,12 +307,14 @@
         "module:internal/checks/aws_dms.go",
         "module:internal/checks/aws_docdb_neptune.go",
         "module:internal/checks/aws_ec2_posture.go",
+        "module:internal/checks/aws_ec2_userdata.go",
         "module:internal/checks/aws_edge_tls.go",
         "module:internal/checks/aws_efs_fsx.go",
         "module:internal/checks/aws_elasticache.go",
         "module:internal/checks/aws_elb.go",
         "module:internal/checks/aws_emr_appsync_beanstalk.go",
         "module:internal/checks/aws_iam_groups.go",
+        "module:internal/checks/aws_iam_external_id.go",
         "module:internal/checks/aws_iam_inline_policies.go",
         "module:internal/checks/aws_iam_observed.go",
         "module:internal/checks/aws_iam_policies.go",
@@ -320,6 +322,7 @@
         "module:internal/checks/aws_iam_role_trust.go",
         "module:internal/checks/aws_iam_trust_conditions.go",
         "module:internal/checks/aws_iam_unused_45d.go",
+        "module:internal/checks/aws_lambda_env.go",
         "module:internal/checks/aws_launch_config.go",
         "module:internal/checks/aws_lifecycle.go",
         "module:internal/checks/aws_logging.go",
@@ -355,6 +358,7 @@
       "status": "unmeasured",
       "entries": [
         "module:internal/checks/azure.go",
+        "module:internal/checks/azure_acr.go",
         "module:internal/checks/azure_aks.go",
         "module:internal/checks/azure_cmk_certs.go",
         "module:internal/checks/azure_databricks.go",
@@ -384,8 +388,10 @@
       ],
       "status": "unmeasured",
       "entries": [
+        "module:internal/checks/gcp_cloudbuild_secret.go",
         "module:internal/checks/gcp_cloudsql.go",
         "module:internal/checks/gcp_compute.go",
+        "module:internal/checks/gcp_gce_metadata_secret.go",
         "module:internal/checks/gcp_data.go",
         "module:internal/checks/gcp_gke.go",
         "module:internal/checks/gcp_gke_nodes.go",
@@ -484,6 +490,7 @@
         "module:internal/checks/cspm_serverless.go",
         "module:internal/checks/frameworks/frameworks.go",
         "module:internal/checks/frameworks/render.go",
+        "module:internal/checks/goatcoverage/goatcoverage.go",
         "module:internal/checks/hygiene.go",
         "module:internal/checks/keyscan/keys.go",
         "module:internal/checks/keyscan/keyscan.go",
@@ -497,6 +504,7 @@
         "module:internal/checks/upstream/parse.go",
         "module:internal/checks/upstream/prowler_cis.go",
         "module:internal/checks/upstream/sources.go",
+        "module:internal/checks/vm_disk_contents.go",
         "module:internal/checks/vm_eol.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
@@ -877,6 +885,7 @@
         "module:internal/collect/aws/autoscaling.go",
         "module:internal/collect/aws/ec2_fields.go",
         "module:internal/collect/aws/instances.go",
+        "module:internal/collect/aws/instances_userdata.go",
         "module:internal/collect/aws/protocol_fixture_integration.go",
         "module:internal/collect/aws/launch_templates.go"
       ],
@@ -894,6 +903,7 @@
       ],
       "status": "unmeasured",
       "entries": [
+        "module:internal/collect/aws/ecr_images.go",
         "module:internal/collect/aws/ecr_scanning.go",
         "module:internal/collect/aws/ecrauth.go"
       ],
@@ -1361,6 +1371,8 @@
         "collection:internal/collect/aws:Collect",
         "collection:internal/collect/aws:collectAll",
         "collection:internal/collect/aws:collectECR",
+        "collection:internal/collect/aws:collectECRImageList",
+        "collection:internal/collect/aws:collectECRImages",
         "collection:internal/collect/aws:collectECRRepos",
         "collection:internal/collect/aws:collectGlobalServices",
         "collection:internal/collect/aws:collectKMS",
@@ -1655,6 +1667,8 @@
       ],
       "status": "unmeasured",
       "entries": [
+        "collection:internal/collect/azure:collectACR",
+        "module:internal/collect/azure/acr.go",
         "collection:internal/collect/azure:collectAKS",
         "module:internal/collect/azure/aks.go"
       ],
@@ -1940,6 +1954,7 @@
       "status": "unmeasured",
       "entries": [
         "module:internal/collect/collect.go",
+        "module:internal/collect/exposed_secret.go",
         "module:internal/collect/kubernetes_identity.go",
         "module:internal/collect/image.go"
       ],
@@ -2017,7 +2032,9 @@
       "status": "unmeasured",
       "entries": [
         "collection:internal/collect/gcp:collectArtifactRegistry",
-        "module:internal/collect/gcp/artifactregistry.go"
+        "collection:internal/collect/gcp:collectRegistryImages",
+        "module:internal/collect/gcp/artifactregistry.go",
+        "module:internal/collect/gcp/artifactregistry_images.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
@@ -2156,8 +2173,11 @@
       ],
       "status": "unmeasured",
       "entries": [
+        "collection:internal/collect/gcp:collectCloudBuild",
         "collection:internal/collect/gcp:collectFunctions",
-        "module:internal/collect/gcp/functions.go"
+        "module:internal/collect/gcp/cloudbuild.go",
+        "module:internal/collect/gcp/functions.go",
+        "module:internal/collect/gcp/metadata_secrets.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
@@ -2512,6 +2532,7 @@
         "collection:internal/collect/github:collectRepoHarvest",
         "module:internal/collect/github/identity_harvest.go",
         "module:internal/collect/github/image_harvest.go",
+        "module:internal/collect/github/key_exposure.go",
         "module:internal/collect/github/workflow_ingest.go"
       ],
       "next_action": "Retain populated deterministic API/native fixtures; complete latency, quota, denied/partial and recovery scenarios across profiles before coverage credit. Async SBOM ready and pending report costs are distinct."
@@ -3667,6 +3688,7 @@
         "job:disk_scan_plan",
         "job:disk_scan_sweep",
         "job:disk_scan_volume",
+        "module:internal/app/diskscan/contents.go",
         "module:internal/app/diskscan/domain.go",
         "module:internal/app/diskscan/envelope/envelope.go",
         "module:internal/app/diskscan/handler.go",
@@ -3681,6 +3703,7 @@
         "module:internal/jobs/diskscan_register.go",
         "module:internal/jobs/diskscan_sweep.go",
         "module:internal/jobs/diskscan_volume.go",
+        "module:internal/scanner/diskscan/contents.go",
         "module:internal/scanner/diskscan/contracts.go",
         "module:internal/scanner/diskscan/limitedfs.go",
         "module:internal/scanner/diskscan/scan.go",
@@ -3886,6 +3909,8 @@
       "status": "unmeasured",
       "entries": [
         "module:internal/scanner/iac/checks.go",
+        "module:internal/scanner/iac/ciconfig.go",
+        "module:internal/scanner/iac/cloudformation.go",
         "module:internal/scanner/iac/dockerfile.go",
         "module:internal/scanner/iac/iac.go",
         "module:internal/scanner/iac/plan.go",
@@ -3911,7 +3936,10 @@
         "module:internal/scanner/iac/translate_aws_services.go",
         "module:internal/scanner/iac/translate_aws_storage.go",
         "module:internal/scanner/iac/translate_azure.go",
+        "module:internal/scanner/iac/translate_azure_registry.go",
+        "module:internal/scanner/iac/translate_azure_webapp.go",
         "module:internal/scanner/iac/translate_gcp.go",
+        "module:internal/scanner/iac/translate_gcp_data.go",
         "module:internal/scanner/iac/translate_gcp_gke.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
@@ -3934,6 +3962,8 @@
         "module:internal/jobs/imagevuln_prune.go",
         "module:internal/scanner/contentscan/contentscan.go",
         "module:internal/scanner/contentscan/rules.go",
+        "module:internal/scanner/contentscan/rules_more.go",
+        "module:internal/scanner/imagevuln/acr.go",
         "module:internal/scanner/imagevuln/baseimage.go",
         "module:internal/scanner/imagevuln/catalogue.go",
         "module:internal/scanner/imagevuln/content.go",
@@ -3942,7 +3972,9 @@
         "module:internal/scanner/imagevuln/imagevuln.go",
         "module:internal/scanner/imagevuln/layerwalk.go",
         "module:internal/scanner/imagevuln/osv_adapter.go",
-        "module:internal/scanner/imagevuln/registry.go"
+        "module:internal/scanner/imagevuln/registry.go",
+        "module:internal/scanner/yarasubset/parse.go",
+        "module:internal/scanner/yarasubset/yarasubset.go"
       ],
       "next_action": "Measure required scenarios on all profiles/native architectures; retain raw costs and independent persisted-output readback."
     },
@@ -5189,6 +5221,7 @@
         "module:cmd/graph/demo.go",
         "module:cmd/graph/diskscan_aws.go",
         "module:cmd/graph/diskscan_cloud.go",
+        "module:cmd/graph/acr_tokens.go",
         "module:cmd/graph/diskscan_demo.go",
         "module:cmd/graph/diskscan_wiring.go",
         "module:cmd/graph/drift_wiring.go",
@@ -6344,6 +6377,7 @@
         "migration:migrations/postgres/00027_credential_limits.sql",
         "migration:migrations/postgres/00028_mcp_oauth.sql",
         "migration:migrations/postgres/00029_mcp_oauth_last_granted.sql",
+        "migration:migrations/postgres/00030_disk_scan_contents.sql",
         "module:internal/migrate/migrate.go",
         "module:internal/migrate/scanner.go",
         "module:internal/migrate/status.go"

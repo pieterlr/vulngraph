@@ -47,6 +47,12 @@ type gceInstance struct {
 	// copied into an asset. A key absent here means the instance does not set it
 	// and therefore inherits the project's value.
 	Controls map[string]string
+	// MetadataSecrets is "rule:fingerprint" pairs for credentials found in any
+	// instance metadata value (startup scripts included); never the values.
+	// Empty when none were found; the key is only stamped for instances whose
+	// metadata was read.
+	MetadataSecrets string
+	MetadataRead    bool
 	// InstanceGroup is the managing instance group's name, from the "created-by"
 	// metadata item GCE sets on every MIG member; empty for a standalone VM.
 	InstanceGroup string
@@ -342,6 +348,7 @@ func (c *Collector) Collect(ctx context.Context, cfg map[string]string) (collect
 	result.Assets = append(result.Assets, pkgAssets...)
 	result.Edges = append(result.Edges, pkgEdges...)
 	applyPostureJoins(&result, projectID, settings, joinInputs{firewalls: firewallsKnown, instances: computeComplete, gke: gkeComplete}, now)
+	collect.AddExposedSecrets(&result)
 	return result, nil
 }
 
@@ -483,6 +490,9 @@ func gceMetadata(in gceInstance, projControls map[string]string, projKnown bool)
 		m["shielded_secure_boot"] = boolStr(in.Shielded.SecureBoot)
 		m["shielded_vtpm"] = boolStr(in.Shielded.VTPM)
 		m["shielded_integrity_monitoring"] = boolStr(in.Shielded.IntegrityMonitoring)
+	}
+	if in.MetadataRead {
+		m["metadata_secrets"] = in.MetadataSecrets
 	}
 	for key, out := range gceControlKeys {
 		if v, ok := resolveGCEControl(in.Controls, projControls, projKnown, key); ok {
@@ -652,6 +662,7 @@ func toNeutral(in *compute.Instance) gceInstance {
 	}
 	if in.Metadata != nil {
 		g.Controls = controlMetadata(in.Metadata.Items)
+		g.MetadataSecrets, g.MetadataRead = metadataSecrets(in.Metadata.Items), true
 		for _, item := range in.Metadata.Items {
 			if item != nil && item.Key == "created-by" && item.Value != nil {
 				g.InstanceGroup = lastSegment(*item.Value)

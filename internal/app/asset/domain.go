@@ -104,6 +104,23 @@ const (
 	MetaDiskScan    = "disk_scan"
 	MetaDiskScanGap = "disk_scan_gap"
 
+	// MetaDiskContents says how far the disk scan's file walk got on a VM:
+	// DiskContentsComplete or DiskContentsIncomplete. Absent means the files
+	// were not read (the walk is off, or no disk was read), never "clean".
+	// MetaDiskSecrets and MetaDiskMalware list what it found as "rule:fingerprint:path"
+	// and "sha256:path"; an empty value on a complete walk is read-and-clean.
+	MetaDiskContents = "disk_contents"
+	MetaDiskSecrets  = "disk_secrets"
+	MetaDiskMalware  = "disk_malware"
+
+	// MetaDiskLanguagePackages says whether the language packages read from the
+	// disk are everything installed (DiskContentsComplete) or only what a bound
+	// left (DiskContentsIncomplete). Absent: the files were not read.
+	MetaDiskLanguagePackages = "disk_language_packages"
+
+	DiskContentsComplete   = "complete"
+	DiskContentsIncomplete = "incomplete"
+
 	DiskScanScanned    = "scanned"
 	DiskScanNotEnabled = "not_enabled"
 	DiskScanNone       = "none"

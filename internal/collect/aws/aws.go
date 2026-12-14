@@ -329,6 +329,7 @@ func (c *Collector) collectAll(ctx context.Context, cfg map[string]string) (coll
 					regionSkip(err, region, "ec2 instance")
 					return
 				}
+				stampUserDataSecrets(ctx, client, instances)
 				complete(region, "ec2:instances", []string{"ec2_instance"}, len(instances))
 				ledger.coreSucceeded()
 				resultMu.Lock()
@@ -449,6 +450,17 @@ func (c *Collector) collectAll(ctx context.Context, cfg map[string]string) (coll
 					resultMu.Lock()
 					defer resultMu.Unlock()
 					result.Assets = append(result.Assets, more...)
+				},
+				func() {
+					more, err := collectECRImages(ctx, rcfg, region, accountID, now)
+					if len(more) > 0 {
+						resultMu.Lock()
+						result.Assets = append(result.Assets, more...)
+						resultMu.Unlock()
+					}
+					if err != nil {
+						regionSkip(err, region, "ecr images")
+					}
 				},
 				func() {
 					more, partial, nodegroupsPartial, err := collectEKS(ctx, rcfg, region, accountID, now)
@@ -606,6 +618,7 @@ func (c *Collector) collectAll(ctx context.Context, cfg map[string]string) (coll
 	annotateRouting(result.Assets, routesByRegion)
 	annotateVolumeSnapshots(result.Assets, snapshotVolumesByRegion)
 	joinCrossAssetFacts(result.Assets) // needs every collector's output, regional and global
+	collect.AddExposedSecrets(&result)
 
 	// Inventory coverage: EKS clusters GuardDuty reports threats about that this
 	// sweep's asset inventory does not contain. Runs last so it sees every asset

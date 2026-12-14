@@ -8,6 +8,35 @@ contain breaking changes; they are called out in its entry.
 ## [Unreleased]
 
 ### Added
+- A GDPR technical-safeguards example mapping (`docs/frameworks/gdpr_security.yaml`) for `FRAMEWORKS_DIR`, covering Articles 5, 25, 32 and 33. It is derived by analogy from the HIPAA example, not from a published GDPR mapping, and every mapped requirement is marked so it can fail or show unknown but never pass. HIPAA, PCI DSS, ISO 27001 and SOC 2 examples already existed in the same directory.
+- Two Azure Container Registry checks (`azure-acr-admin-user-enabled`, `azure-acr-anonymous-pull-enabled`) read the new registry assets. An unreported setting is unknown, not clean.
+- The Terraform sweep translates `azurerm_container_registry` and `azurerm_managed_disk` (Azure) and `google_kms_crypto_key` and `google_bigquery_dataset` (GCP), so the matching cloud checks (registry access, disk exportability, key rotation, public and unencrypted datasets) also run on code before deploy. A value the configuration does not state, or a dataset another resource may add access entries to, leaves the setting unknown rather than clean.
+- The secret rule pack grows by 73 provider formats (cloud and CI tokens, AI and developer-platform keys, payment, messaging and webhook secrets, PGP and age keys), about 100 in all. Each is a fixed prefix or shape; there is still no generic entropy or `password=` rule. Every rule has a sample test, and a hit carries a fingerprint, never the value.
+- Azure Container Registry images are listed and scanned. The Azure connector lists each registry's admin-user, anonymous-pull and public-network settings (`azure_container_registry`) and its newest images as `container_image` assets, and the image sweep pulls them with a registry token minted from the connector. A registry that cannot be read says so in `images_listed` rather than reading as empty. See `docs/iam/acr-registry-permission.md`.
+- `MALWARE_RULES_FILE` takes an offline rule file in a documented YARA subset (text, hex with wildcards and RE2 strings; `any/all/N of them`, `filesize`, `uintN(offset)`), matched in pure Go against image files and VM disk files. A match is a `yara:<rule>` malware hit carrying the file's SHA-256. A rule using anything outside the subset rejects the whole file with its line, and a file that cannot be used makes every scan incomplete.
+- With `DISK_SCAN_CONTENTS=on` (chart `config.diskScanContents`), the opt-in agentless VM disk scan also walks the root filesystem for provider credentials and known-malware hashes, the way the image scan does. A credential becomes an `exposed_secret` node held by the VM and raises its score; four checks (`aws-ec2-disk-secret`, `azure-vm-disk-secret`, `aws-ec2-disk-malware`, `azure-vm-disk-malware`) report it. Only a rule, path and fingerprint are kept. A walk that hit a bound is stored incomplete and a disk not walked reads as unknown. Adds table `disk_scan_contents` and amends ADR 096. It also lists the npm, PyPI, RubyGems and Go packages on the disk (joined to the VM like OS packages) and matches files against an optional rule file.
+- A repository that holds a working AWS access key pair now links to the user it unlocks: a secret scan of the harvested files finds a key id beside its secret, the id is matched to the live user's active keys, and a `key_exposed_in` edge (IAM user to repository) hands the user's blast radius to the repo's score. Only the public key id is kept, never the secret. IAM users now carry `access_key_ids`. An id with no secret beside it, or one not on a live active key, adds nothing.
+- Pipeline files in a repository (`.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/config.yml`) are scanned for hard-coded credentials (by the secret rule pack, fingerprints only), downloads piped into a shell, disabled TLS verification, privileged containers and unpinned job images. A value built from a variable is unknown and raises nothing.
+- CloudFormation templates (and CDK synth output) in a repository are read by the IaC scanner: S3 buckets, EC2 security groups and RDS instances are judged by the same live checks as Terraform. An intrinsic function is an unknown value, and a property the projection does not model is unknown, not the default. Other resource types are not read yet.
+- Artifact Registry Docker images that no workload runs yet are listed as `container_image` assets and scanned, as ECR images are. The secret rule pack gains fifteen provider formats (npm, PyPI, Google API key, SendGrid, Shopify, DigitalOcean, Terraform Cloud, Docker Hub, Databricks, Grafana, Postman, Linear, Anthropic, OpenAI project key, Azure storage connection string).
+- ECR images that no workload runs yet are listed as `container_image` assets (newest 20 per repository, 500 per region) and scanned by the existing image-vulnerability sweep; an image that is also running stays one node.
+- The scenario coverage matrix now also covers CloudGoat (31 scenarios) and Stratus Red Team (103 attack techniques), each with its own checkout env var for the completeness test.
+- Compute Engine instance metadata (startup scripts included) is scanned for credentials (`gcp-gce-metadata-secret`), and `aws-iam-role-cross-account-no-external-id` flags a role another account can assume without `sts:ExternalId`. Credentials feed the same `exposed_secret` / `holds_secret` graph nodes.
+- EC2 user data is scanned for credentials (`aws-ec2-userdata-secret`). Findings become `exposed_secret` nodes joined by `holds_secret`; the script and the values are never stored, and an unreadable instance is unknown, not clean.
+- Plaintext credentials in a workload's configuration are now graph nodes: an `exposed_secret` asset (variable name and holder only, never the value) linked by a `holds_secret` edge, so the holder's risk score rises and the graph answers "which workloads carry a credential". Fed by Lambda, ECS task definitions, Cloud Run and Cloud Functions environment variables.
+
+- Lambda environment secrets. The AWS collector reads each function's environment from the
+  `ListFunctions` response it already makes and records only the names of variables that hold a
+  credential in clear (`plaintext_secret_env`), using the rule the ECS checks use; values are never
+  stored. New check `aws-lambda-env-plaintext-secret` grades a static AWS key High and any other
+  password or token-named literal Medium. An environment AWS could not decrypt for the collector is
+  unknown, never clean.
+
+- Scenario coverage matrix for the CNAPPgoat test corpus (`internal/checks/goatcoverage`). Each of
+  its 100 scenarios is mapped to the registry checks, or the non-check engine, judged to flag the flaw
+  it plants, with what is missing where they do not. Tests fail when a cited check is renamed, and,
+  with `CNAPPGOAT_SCENARIOS_DIR` set to a checkout, when an upstream scenario has no rule. The mapping is
+  declared from reading the code; no scenario has been deployed against it.
 
 - MCP OAuth hardening (ADR 106). An admin lists registered MCP clients and removes one, with every
   grant and token under it, in Settings → MCP (`GET /api/oauth/clients`,

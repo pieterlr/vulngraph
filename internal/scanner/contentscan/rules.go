@@ -16,15 +16,33 @@ type rule struct {
 	re        *regexp.Regexp
 }
 
-var rules = []rule{
+var coreRules = []rule{
 	{id: "github-token", title: "GitHub token", re: regexp.MustCompile(`\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36})\b`)},
 	{id: "github-fine-grained-token", title: "GitHub fine-grained token", re: regexp.MustCompile(`\b(github_pat_[A-Za-z0-9_]{82})\b`)},
 	{id: "gitlab-token", title: "GitLab personal access token", re: regexp.MustCompile(`\b(glpat-[A-Za-z0-9_\-]{20})\b`)},
 	{id: "slack-token", title: "Slack token", re: regexp.MustCompile(`\b(xox[baprs]-[0-9]{10,13}-[0-9A-Za-z\-]{10,})\b`)},
 	{id: "slack-webhook", title: "Slack incoming webhook", re: regexp.MustCompile(`(https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{24})`)},
 	{id: "stripe-live-key", title: "Stripe live secret key", re: regexp.MustCompile(`\b((?:sk|rk)_live_[A-Za-z0-9]{24,99})\b`)},
+	{id: "npm-token", title: "npm access token", re: regexp.MustCompile(`\b(npm_[A-Za-z0-9]{36})\b`)},
+	{id: "pypi-token", title: "PyPI upload token", re: regexp.MustCompile(`\b(pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{50,})`)},
+	{id: "google-api-key", title: "Google API key", re: regexp.MustCompile(`\b(AIza[0-9A-Za-z_\-]{35})\b`)},
+	{id: "sendgrid-key", title: "SendGrid API key", re: regexp.MustCompile(`\b(SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43})\b`)},
+	{id: "shopify-token", title: "Shopify access token", re: regexp.MustCompile(`\b(shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32})\b`)},
+	{id: "digitalocean-token", title: "DigitalOcean personal access token", re: regexp.MustCompile(`\b(dop_v1_[a-f0-9]{64})\b`)},
+	{id: "terraform-cloud-token", title: "Terraform Cloud API token", re: regexp.MustCompile(`\b([A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_\-]{60,70})\b`)},
+	{id: "dockerhub-token", title: "Docker Hub personal access token", re: regexp.MustCompile(`\b(dckr_pat_[A-Za-z0-9_\-]{27})`)},
+	{id: "databricks-token", title: "Databricks personal access token", re: regexp.MustCompile(`\b(dapi[a-f0-9]{32})\b`)},
+	{id: "grafana-token", title: "Grafana service account token", re: regexp.MustCompile(`\b(glsa_[A-Za-z0-9]{32}_[a-f0-9]{8})\b`)},
+	{id: "postman-key", title: "Postman API key", re: regexp.MustCompile(`\b(PMAK-[a-f0-9]{24}-[a-f0-9]{34})\b`)},
+	{id: "linear-key", title: "Linear API key", re: regexp.MustCompile(`\b(lin_api_[A-Za-z0-9]{40})\b`)},
+	{id: "anthropic-key", title: "Anthropic API key", re: regexp.MustCompile(`\b(sk-ant-(?:api03|admin01)-[A-Za-z0-9_\-]{80,100})`)},
+	{id: "openai-project-key", title: "OpenAI project API key", re: regexp.MustCompile(`\b(sk-proj-[A-Za-z0-9_\-]{48,})`)},
+	{id: "azure-storage-key", title: "Azure storage account key in a connection string", re: regexp.MustCompile(`DefaultEndpointsProtocol=https?;AccountName=[a-z0-9]{3,24};AccountKey=([A-Za-z0-9+/]{86}==)`)},
 	{id: "private-key", title: "Private key (PEM)", re: regexp.MustCompile(`(-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s\S]{32,}?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)`)},
 }
+
+// rules is every rule the scanner runs: the core pack and the further formats.
+var rules = append(append([]rule{}, coreRules...), moreRules...)
 
 // AWS keys are only a hit as a pair: an access key id and, in the same file,
 // a 40-character secret beside a name that says it is one. A key id alone is
@@ -83,3 +101,7 @@ func findSecrets(path string, body []byte) []Hit {
 func lineAt(body []byte, at int) int {
 	return bytes.Count(body[:at], []byte{'\n'}) + 1
 }
+
+// ScanText runs the secret rule pack over text that is not a file in an
+// image, such as an instance's user data. Hits carry fingerprints, never values.
+func ScanText(name string, body []byte) []Hit { return findSecrets(name, body) }

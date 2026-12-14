@@ -89,9 +89,11 @@ limits are in [capabilities](capabilities.md).
   LVM, RAID, btrfs, ZFS or Windows disks, no encrypted volume without its key, no ext4 or XFS feature
   the readers do not handle (inline data, bigalloc, realtime volumes), and no data volumes. The journal is
   not replayed, so a snapshot taken mid-write can show slightly older package state. It reads OS
-  package databases only: language packages (npm, pip, Go modules) on the disk are not read, so a VM
-  can read as having no known OS package vulnerabilities while its application dependencies are
-  unscanned. A disk it cannot read is a gap (`unsupported_fs`, `unsupported_partition`,
+  package databases, and with `DISK_SCAN_CONTENTS=on` also the language packages it finds (npm
+  `node_modules`, PyPI `dist-info`/`egg-info`, RubyGems specifications, Go binaries); with that
+  switch off, a VM can read as having no known OS package vulnerabilities while its application
+  dependencies are unscanned. Language packages inside container images on the disk, and those
+  past a bound, are not listed, and a walk that hit a bound says so. A disk it cannot read is a gap (`unsupported_fs`, `unsupported_partition`,
   `encrypted_no_key`, `read_error`, `over_cap`), never a clean result. GCP has no disk reader yet. On
   Azure, `existing_snapshots` mode needs the dedicated disk-scan principal too (a read-only role: snapshot
   read, `beginGetAccess` and `endGetAccess`), because reading snapshot bytes needs a read SAS; AWS and GCP
@@ -219,9 +221,9 @@ limits are in [capabilities](capabilities.md).
   Defender sent, with the ARM type as its resource type.
 - **The image secret scan has a scope.** Files over 1 MiB, documentation and test directories and
   the Debian snakeoil key are not searched; a language package manifest is searched, an OS package
-  database is not. The rule pack covers fixed provider formats only, so a password in a config file
-  is not found. Disk snapshots are not searched yet: the scanner pod that reads them cannot write
-  findings.
+  database is not. The rule pack covers about 100 fixed provider formats (prefixed or shaped tokens, keys and
+  webhooks) and nothing generic, so a password in a config file, a bare JWT or a high-entropy string
+  is not found. VM disks are searched only with `DISK_SCAN_CONTENTS=on`.
 - **Agent federation takes a public issuer, exact claims and fresh tokens.** The issuer's discovery
   document and keys are fetched over https from public addresses, so an issuer reachable only on a
   private network cannot be used. Subjects are matched exactly (no wildcards), so a CI system with

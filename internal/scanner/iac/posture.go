@@ -68,7 +68,10 @@ var translators = joinTranslators(
 	awsIAMTranslators,
 	gcpTranslators,
 	gcpGKETranslators,
+	gcpDataTranslators,
 	azureTranslators,
+	azureRegistryTranslators,
+	azureWebAppTranslators,
 )
 
 func joinTranslators(tables ...map[string]translator) map[string]translator {
