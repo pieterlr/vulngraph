@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/vulngraph/vulngraph/internal/app/finding"
+	"github.com/vulngraph/vulngraph/internal/collect/iac"
 )
 
 const tfBackendTF = `
@@ -413,4 +415,182 @@ resource "aws_iam_role" "r_` + k + `" {}
 	require.Len(t, assets, 3)
 	require.Equal(t, []string{"example-tf-state/a/terraform.tfstate", "example-tf-state/b/terraform.tfstate", "example-tf-state/c/terraform.tfstate"},
 		reader.readOrder, "backends are read in sorted order")
+}
+
+const tfModuleRepoTF = `
+terraform {
+  backend "s3" {
+    bucket = "state-bucket"
+    key    = "org/repo/terraform.tfstate"
+  }
+}
+
+resource "aws_s3_bucket" "this" {}
+
+module "net" {
+  source = "git::https://github.com/org/tf-modules.git//vpc?ref=v3"
+}
+
+module "local" {
+  source = "./modules/store"
+}
+
+module "outer" {
+  source = "./modules/outer"
+}
+`
+
+const tfModuleStateJSON = `{"resources":[
+  {"module":"module.net","mode":"managed","type":"aws_s3_bucket","name":"this","instances":[{"attributes":{"arn":"arn:aws:s3:::remote-bucket"}}]},
+  {"module":"module.local","mode":"managed","type":"aws_s3_bucket","name":"data","instances":[{"attributes":{"arn":"arn:aws:s3:::local-bucket"}}]},
+  {"module":"module.outer.module.ext","mode":"managed","type":"aws_s3_bucket","name":"x","instances":[{"attributes":{"arn":"arn:aws:s3:::chain-bucket"}}]},
+  {"module":"module.ghost","mode":"managed","type":"aws_s3_bucket","name":"this","instances":[{"attributes":{"arn":"arn:aws:s3:::ghost-bucket"}}]},
+  {"module":"module.local","mode":"managed","type":"aws_s3_bucket","name":"missing","instances":[{"attributes":{"arn":"arn:aws:s3:::undeclared-bucket"}}]},
+  {"mode":"managed","type":"aws_s3_bucket","name":"this","instances":[{"attributes":{"arn":"arn:aws:s3:::root-bucket"}}]}
+]}`
+
+func TestCollectTFState_ModulePathAttribution(t *testing.T) {
+	c := &Collector{
+		tfStateFiles: func(_ context.Context, _, _ string, _ repo) map[string]string {
+			return map[string]string{
+				"main.tf":                tfModuleRepoTF,
+				"modules/store/main.tf":  `resource "aws_s3_bucket" "data" {}`,
+				"modules/outer/main.tf":  "module \"ext\" {\n  source  = \"registry/x/aws\"\n  version = \"1.0.0\"\n}\n",
+				"unrelated/root/main.tf": `resource "aws_s3_bucket" "missing" {}`,
+			}
+		},
+	}
+	reader := &fakeTFStateReader{data: map[string][]byte{
+		"state-bucket/org/repo/terraform.tfstate": []byte(tfModuleStateJSON),
+	}}
+	repos := []repo{{FullName: "org/repo", Name: "repo", DefaultBranch: "main"}}
+
+	assets, _ := c.collectTFState(context.Background(), "", "", repos, reader, nil, fakeConn("conn-1", true, nil), "123456789012")
+
+	byARN := map[string]map[string]string{}
+	for _, a := range assets {
+		byARN[a.Metadata["target_arn"]] = a.Metadata
+	}
+	require.Len(t, byARN, 4, "ghost module and the address no local module declares are dropped")
+
+	remote := byARN["arn:aws:s3:::remote-bucket"]
+	require.Equal(t, "module.net", remote["module_path"], "a root declaration of the same TYPE.NAME must not make a remote module instance local")
+	require.Equal(t, "git::https://github.com/org/tf-modules.git//vpc?ref=v3", remote["module_source"])
+	require.Equal(t, "v3", remote["module_ref"])
+
+	local := byARN["arn:aws:s3:::local-bucket"]
+	require.Equal(t, "module.local", local["module_path"])
+	require.NotContains(t, local, "module_source")
+
+	chain := byARN["arn:aws:s3:::chain-bucket"]
+	require.Equal(t, "module.outer.module.ext", chain["module_path"])
+	require.Equal(t, "registry/x/aws", chain["module_source"])
+	require.Equal(t, "1.0.0", chain["module_ref"])
+
+	root := byARN["arn:aws:s3:::root-bucket"]
+	require.NotContains(t, root, "module_path")
+	require.NotContains(t, root, "module_source")
+}
+
+func TestCollectTFState_RootResourceMetadataUnchanged(t *testing.T) {
+	c := &Collector{
+		tfStateFiles: func(_ context.Context, _, _ string, _ repo) map[string]string {
+			return map[string]string{"main.tf": tfBackendTF}
+		},
+	}
+	reader := &fakeTFStateReader{data: map[string][]byte{
+		"state-bucket/org/repo/terraform.tfstate": []byte(tfStateJSON),
+	}}
+	repos := []repo{{FullName: "org/repo", Name: "repo", DefaultBranch: "main"}}
+
+	assets, _ := c.collectTFState(context.Background(), "", "", repos, reader, nil, fakeConn("conn-1", true, nil), "123456789012")
+
+	require.Len(t, assets, 1)
+	require.Equal(t, map[string]string{
+		"repo":          "org/repo",
+		"address":       "aws_iam_role.app",
+		"state":         "state-bucket/org/repo/terraform.tfstate",
+		"state_address": "aws_iam_role.app",
+		"target_arn":    "arn:aws:iam::123456789012:role/app",
+		"account_id":    "123456789012",
+	}, assets[0].Metadata)
+}
+
+func TestCollectTFState_RepoWithOnlyModuleCallsIsRead(t *testing.T) {
+	c := &Collector{
+		tfStateFiles: func(_ context.Context, _, _ string, _ repo) map[string]string {
+			return map[string]string{"main.tf": `
+terraform {
+  backend "s3" {
+    bucket = "state-bucket"
+    key    = "org/repo/terraform.tfstate"
+  }
+}
+module "net" { source = "registry/x/aws" }
+`}
+		},
+	}
+	reader := &fakeTFStateReader{data: map[string][]byte{
+		"state-bucket/org/repo/terraform.tfstate": []byte(`{"resources":[{"module":"module.net","mode":"managed","type":"aws_s3_bucket","name":"b","instances":[{"attributes":{"arn":"arn:aws:s3:::b"}}]}]}`),
+	}}
+	repos := []repo{{FullName: "org/repo", Name: "repo", DefaultBranch: "main"}}
+
+	assets, _ := c.collectTFState(context.Background(), "", "", repos, reader, nil, fakeConn("conn-1", true, nil), "123456789012")
+
+	require.Len(t, assets, 1)
+	require.Equal(t, "registry/x/aws", assets[0].Metadata["module_source"])
+}
+
+func TestParseTFStateInputs_ModuleBounds(t *testing.T) {
+	t.Run("only directories a local module call points at are stored", func(t *testing.T) {
+		in := parseTFStateInputs(map[string]string{
+			"main.tf":            "module \"s\" {\n  source = \"./modules/store\"\n}\n",
+			"modules/store/a.tf": `resource "aws_s3_bucket" "b" {}` + "\n" + `resource "aws_s3_bucket" "b" {}`,
+			"modules/other/a.tf": `resource "aws_s3_bucket" "o" {}`,
+		})
+		require.Equal(t, map[string][]string{"modules/store": {"aws_s3_bucket.b"}}, in.DirDeclared)
+		require.Zero(t, in.CapDropped)
+	})
+	t.Run("module calls per repo are capped and counted", func(t *testing.T) {
+		files := map[string]string{}
+		for i := 0; i < maxModuleCallsPerRepo/iac.MaxModuleCallsPerFile+2; i++ {
+			files[fmt.Sprintf("d%d/main.tf", i)] = strings.Repeat("module \"a\" {\n  source = \"./a\"\n}\n", iac.MaxModuleCallsPerFile)
+		}
+		in := parseTFStateInputs(files)
+		require.Len(t, in.Modules, maxModuleCallsPerRepo)
+		require.Positive(t, in.CapDropped)
+	})
+}
+
+func TestTFStateCoverage_DroppedModuleInstancesAreNotComplete(t *testing.T) {
+	const backend = `terraform {
+  backend "s3" {
+    bucket = "state-bucket"
+    key    = "org/repo/terraform.tfstate"
+  }
+}
+`
+	reader := &fakeTFStateReader{data: map[string][]byte{
+		"state-bucket/org/repo/terraform.tfstate": []byte(`{"resources":[{"module":"module.ghost","mode":"managed","type":"aws_s3_bucket","name":"b","instances":[{"attributes":{"arn":"arn:aws:s3:::b"}}]}]}`),
+	}}
+	repos := []repo{{FullName: "org/repo", Name: "repo", DefaultBranch: "main"}}
+	run := func(files map[string]string) string {
+		_, _, cov := tfStateFromInputs(context.Background(), repos, func(repo) tfStateInputs { return parseTFStateInputs(files) },
+			reader, nil, fakeConn("conn-1", true, nil), "123456789012")
+		return cov["org/repo"]
+	}
+
+	require.Equal(t, coveragePartial, run(map[string]string{"main.tf": backend + `resource "aws_s3_bucket" "x" {}`}),
+		"an instance in a module no call matches is unattributed, not unowned")
+	require.Equal(t, coverageComplete, run(map[string]string{"main.tf": backend + `resource "aws_s3_bucket" "x" {}` + "\nmodule \"ghost\" {\n  source = \"registry/x/aws\"\n}\n"}))
+}
+
+func TestTFStateCoverage_BoundHitIsPartial(t *testing.T) {
+	reader := &fakeTFStateReader{data: map[string][]byte{"state-bucket/org/repo/terraform.tfstate": []byte(`{"resources":[]}`)}}
+	repos := []repo{{FullName: "org/repo", Name: "repo", DefaultBranch: "main"}}
+	in := parseTFStateInputs(map[string]string{"main.tf": tfBackendTF})
+	in.CapDropped = 3
+	_, _, cov := tfStateFromInputs(context.Background(), repos, func(repo) tfStateInputs { return in },
+		reader, nil, fakeConn("conn-1", true, nil), "123456789012")
+	require.Equal(t, coveragePartial, cov["org/repo"])
 }
